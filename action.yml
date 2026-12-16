@@ -1,0 +1,55 @@
+name: Copilot PR reviewer
+description: Review a pull request diff with the GitHub Copilot SDK and post a GitHub review.
+
+inputs:
+  copilot_token:
+    description: Fine-grained PAT with Copilot Requests access
+    required: true
+  review_token:
+    description: Credential of the review identity (not used in the github-actions[bot] mode)
+    required: false
+  members_token:
+    description: Credential that can read Infineon organization membership
+    required: false
+  github_token:
+    description: Workflow token with read access to the PR, checks, and statuses
+    required: true
+  reviewer_login:
+    description: ifx-makers-bot or github-actions[bot]
+    required: true
+  required_checks:
+    description: JSON list of required check names
+    required: true
+  data_approved:
+    description: Must be true after the repository has approved sending review data to Copilot
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Fetch pinned review skill
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      with:
+        repository: mattpocock/skills
+        ref: 0cf239c83ccd814b53e8d526dd7bef0e9a49aca3
+        path: review-skill
+        persist-credentials: false
+    - name: Set up Python
+      uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+      with:
+        python-version: '3.14'
+    - name: Install pinned dependencies
+      shell: bash
+      run: python -m pip install --no-deps -r "${{ github.action_path }}/requirements.txt"
+    - name: Review the PR
+      shell: bash
+      env:
+        COPILOT_GITHUB_TOKEN: ${{ inputs.copilot_token }}
+        GITHUB_TOKEN: ${{ inputs.github_token }}
+        REVIEW_TOKEN: ${{ inputs.review_token }}
+        REVIEW_MEMBERS_TOKEN: ${{ inputs.members_token }}
+        REVIEW_DATA_APPROVED: ${{ inputs.data_approved }}
+        REVIEWER_LOGIN: ${{ inputs.reviewer_login }}
+        REVIEW_REQUIRED_CHECKS: ${{ inputs.required_checks }}
+        REVIEW_SKILL_FILE: ${{ github.workspace }}/review-skill/skills/engineering/code-review/SKILL.md
+      run: python "${{ github.action_path }}/review.py"
