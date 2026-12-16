@@ -95,6 +95,7 @@ def text(value, limit, *, optional=False):
 
 def validate_result(result, anchors, threads):
     findings, replies, resolved, seen = [], {}, set(), set()
+    by_anchor = {}
     counts = {}
     blocked = False
     for thread in result["Standards"]["threads"]:
@@ -129,12 +130,21 @@ def validate_result(result, anchors, threads):
             if key in seen or (anchor[0], finding["blocking"], body.casefold()) in existing:
                 continue
             seen.add(key)
-            blocked |= finding["blocking"]
-            counts[axis] += 1
-            findings.append({
+            entry = {
                 "path": anchor[0], "side": anchor[1], "line": anchor[2],
                 "body": f"**{axis}** · {'Blocker' if finding['blocking'] else 'Finding'}: {body}" + FINDING_MARKER,
-            })
+            }
+            # One comment per line: keep the first finding unless a later one is a blocker.
+            earlier = by_anchor.get(anchor)
+            if earlier:
+                if not finding["blocking"] or earlier["blocking"]:
+                    continue
+                findings.remove(earlier["entry"])
+                counts[earlier["axis"]] -= 1
+            by_anchor[anchor] = {"entry": entry, "axis": axis, "blocking": finding["blocking"]}
+            blocked |= finding["blocking"]
+            counts[axis] += 1
+            findings.append(entry)
     blocked |= any(threads[ident]["blocking"] for ident in threads.keys() - resolved)
     return findings, replies, resolved, blocked, counts
 

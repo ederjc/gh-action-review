@@ -89,6 +89,17 @@ class DiffTests(unittest.TestCase):
         with self.assertRaisesRegex(gh.ReviewError, "invalid GitHub Markdown"):
             review.validate_result(assessment([{**invalid, "line": 2, "body": "Notify @team."}]), gh.patches([FILE])[1], {})
 
+    def test_one_comment_per_line_prefers_the_blocker(self):
+        anchors = gh.patches([FILE])[1]
+        finding = {"path": "impl.py", "side": "RIGHT", "line": 2, "body": "Skips the last value.", "blocking": False}
+        result = assessment([finding])
+        result["Spec"]["findings"] = [{**finding, "body": "Wrong mean.", "blocking": True}]
+        findings, _, _, blocked, counts = review.validate_result(result, anchors, {})
+        self.assertEqual(len(findings), 1)
+        self.assertIn("Blocker", findings[0]["body"])
+        self.assertTrue(blocked)
+        self.assertEqual(counts, {"Standards": 0, "Spec": 1})
+
     def test_required_checks_fail_closed(self):
         api = Mock()
         api.get.side_effect = [
