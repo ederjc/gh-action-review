@@ -1,0 +1,27 @@
+# Copy into .github/workflows/ in an opted-in repository.
+# Replace both REVIEWER_SHA values with the same full commit SHA.
+name: Copilot PR review
+
+on:
+  pull_request_target:
+    types: [opened, ready_for_review, review_requested]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: PR number (only for the GitHub Actions bot fallback)
+        required: true
+        type: string
+
+permissions:
+  checks: read
+  contents: read
+  issues: read
+  pull-requests: read # Use write only for the github-actions[bot] fallback.
+  statuses: read
+
+jobs:
+  review:
+    uses: OWNER/REVIEWER/.github/workflows/review.yml@REVIEWER_SHA
+    with:
+      reviewer_repository: OWNER/REVIEWER
+      reviewer_revision: REVIEWER_SHA

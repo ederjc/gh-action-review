@@ -1,0 +1,302 @@
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from github_api import (
+    SHA, GitHub, ReviewError, baseline, delta_anchors, delta_patches, eligible, event_pr,
+    pr_patches, required_checks_pass, spec_context, target_context,
+)
+
+
+ROOT = Path(__file__).resolve().parent
+REVIEW_MARKER = re.compile(r"\n\n<!-- copilot-pr-review: (\{[^\n]*\}) -->$")
+FINDING_MARKER = "\n\n<!-- copilot-pr-finding -->"
+FINDING_PREFIX = re.compile(r"^\*\*(?:Standards|Spec)\*\* · (Blocker|Finding): ")
+UNSAFE_MARKDOWN = re.compile(r"</?[a-z!]|https?://|!\[|\]\(|\]\[|(?<!\w)@[\w-]", re.I)
+
+
+def env(name):
+    value = os.environ.get(name)
+    if not value:
+        raise ReviewError(f"{name} is not configured.")
+    return value
+
+
+def review_state(reviews, reviewer):
+    states = []
+    for review in reviews:
+        if (review.get("user") or {}).get("login", "").casefold() != reviewer:
+            continue
+        marker = REVIEW_MARKER.search(review.get("body") or "")
+        if not marker or review.get("state") not in {"APPROVED", "COMMENTED", "DISMISSED"}:
+            continue
+        state = json.loads(marker[1])
+        if (
+            not SHA.fullmatch(state["base"]) or not SHA.fullmatch(state["head"])
+            or state["head"] != review["commit_id"]
+            or not isinstance(state["resolved"], list)
+            or any(type(comment) is not int for comment in state["resolved"])
+            or not isinstance(state["run"], str)
+        ):
+            raise ReviewError("The previous review contains invalid state.")
+        states.append(state)
+    return states
+
+
+def threads_for(comments, reviewer, resolved):
+    threads = {}
+    for comment in comments:
+        body = comment.get("body", "")
+        if (
+            (comment.get("user") or {}).get("login", "").casefold() == reviewer
+            and body.endswith(FINDING_MARKER)
+            and not comment.get("in_reply_to_id")
+            and comment["id"] not in resolved
+        ):
+            finding = body.removesuffix(FINDING_MARKER)
+            prefix = FINDING_PREFIX.match(finding)
+            if not prefix:
+                raise ReviewError("A previous finding has an invalid format.")
+            threads[comment["id"]] = {
+                "id": comment["id"],
+                "path": comment["path"],
+                "line": comment.get("line"),
+                "side": comment.get("side"),
+                "body": finding,
+                "blocking": prefix[1] == "Blocker",
+                "replies": [],
+            }
+    for comment in comments:
+        thread = threads.get(comment.get("in_reply_to_id"))
+        user = (comment.get("user") or {}).get("login", "")
+        if thread:
+            thread["replies"].append({
+                "reviewer": user.casefold() == reviewer,
+                "body": comment["body"].split("\n\n<!-- copilot-pr-reply: ", 1)[0][:800],
+            })
+    if len(threads) > 24:
+        raise ReviewError("Too many unresolved review threads.")
+    for thread in threads.values():
+        thread["replies"] = thread["replies"][-5:]
+    return threads
+
+
+def text(value, limit, *, optional=False):
+    if not isinstance(value, str) or len(value) > limit or UNSAFE_MARKDOWN.search(value):
+        raise ReviewError("The model returned invalid GitHub Markdown.")
+    if not optional and not value.strip():
+        raise ReviewError("The model returned an empty finding.")
+    return value.strip()
+
+
+def validate_result(result, anchors, threads):
+    findings, replies, resolved, seen = [], {}, set(), set()
+    counts = {}
+    blocked = False
+    for thread in result["Standards"]["threads"]:
+        ident = thread["id"]
+        if ident not in threads or ident in replies:
+            raise ReviewError("The model cited an unexpected review thread.")
+        reply = text(thread["reply"], 350, optional=True)
+        if thread["state"] == "fixed":
+            if not reply:
+                raise ReviewError("A fixed thread requires a reason.")
+            resolved.add(ident)
+        elif thread["state"] != "open":
+            raise ReviewError("The model returned an invalid thread state.")
+        replies[ident] = reply
+    if set(replies) != set(threads) or result["Spec"]["threads"]:
+        raise ReviewError("The model returned an invalid prior-thread assessment.")
+    existing = {
+        (threads[ident]["path"], threads[ident]["blocking"], FINDING_PREFIX.sub("", threads[ident]["body"]).casefold())
+        for ident in threads.keys() - resolved
+    }
+    for axis in ("Standards", "Spec"):
+        counts[axis] = 0
+        report = result[axis]
+        if len(report["findings"]) > 4:
+            raise ReviewError("The model exceeded the finding limit.")
+        for finding in report["findings"]:
+            anchor = finding["path"], finding["side"], finding["line"]
+            body = text(finding["body"], 500)
+            if anchor not in anchors:
+                raise ReviewError("The model cited a line outside the current review scope.")
+            key = (*anchor, finding["blocking"], body.casefold())
+            if key in seen or (anchor[0], finding["blocking"], body.casefold()) in existing:
+                continue
+            seen.add(key)
+            blocked |= finding["blocking"]
+            counts[axis] += 1
+            findings.append({
+                "path": anchor[0], "side": anchor[1], "line": anchor[2],
+                "body": f"**{axis}** · {'Blocker' if finding['blocking'] else 'Finding'}: {body}" + FINDING_MARKER,
+            })
+    blocked |= any(threads[ident]["blocking"] for ident in threads.keys() - resolved)
+    return findings, replies, resolved, blocked, counts
+
+
+def assess(data, skill, token):
+    if not token.startswith("github_pat_") or len(token) <= len("github_pat_"):
+        raise ReviewError("COPILOT_GITHUB_TOKEN must be a fine-grained PAT.")
+    with tempfile.TemporaryDirectory(prefix="copilot-review-") as directory:
+        process_env = {
+            "PATH": os.defpath,
+            "HOME": directory,
+            "TMPDIR": directory,
+            "XDG_CONFIG_HOME": directory,
+            "XDG_CACHE_HOME": directory,
+            "COPILOT_GITHUB_TOKEN": token,
+        }
+        try:
+            output = subprocess.run(
+                [sys.executable, "-I", ROOT / "model_worker.py", skill],
+                input=json.dumps(data), text=True, capture_output=True, check=True,
+                timeout=300, cwd=directory, env=process_env,
+            ).stdout
+        except subprocess.TimeoutExpired:
+            raise ReviewError("The Copilot SDK review timed out.") from None
+        except subprocess.CalledProcessError:
+            raise ReviewError(
+                "The Copilot SDK did not return a valid review. Check PAT access, model availability, and skill configuration."
+            ) from None
+    return json.loads(output)
+
+
+def verified_checks():
+    required = json.loads(env("REVIEW_REQUIRED_CHECKS"))
+    if not isinstance(required, list) or not all(isinstance(name, str) and name for name in required):
+        raise ReviewError("REVIEW_REQUIRED_CHECKS must be a JSON list of non-empty check names.")
+    return required
+
+
+def run():
+    event = json.loads(Path(env("GITHUB_EVENT_PATH")).read_text())
+    reviewer = env("REVIEWER_LOGIN").casefold()
+    if reviewer not in {"ifx-makers-bot", "github-actions[bot]"}:
+        raise ReviewError("Unsupported GitHub review identity.")
+    kind = env("GITHUB_EVENT_NAME")
+    number = event_pr(kind, event, reviewer)
+    if number is None:
+        print("Skipped: event does not request this reviewer.")
+        return
+    repository = env("GITHUB_REPOSITORY").casefold()
+    if not re.fullmatch(r"[a-z0-9-]+/[a-z0-9_.-]+", repository):
+        raise ReviewError("Invalid repository identifier.")
+    default_branch = event["repository"]["default_branch"]
+    if env("GITHUB_REF") != f"refs/heads/{default_branch}":
+        raise ReviewError("The reviewer must run from the default branch.")
+    if os.environ.get("REVIEW_DATA_APPROVED") != "true":
+        raise ReviewError("The repository has not opted in to sending review data to Copilot.")
+    repo = f"/repos/{repository}"
+    path = f"{repo}/pulls/{number}"
+    api = GitHub(env("GITHUB_TOKEN"))
+    pr = api.get(path)
+    membership = os.environ.get("REVIEW_MEMBERS_TOKEN")
+    if pr["user"]["login"].casefold() == reviewer or not eligible(pr, repository, membership):
+        print("Skipped: PR eligibility was not verified.")
+        return
+    run_id = env("GITHUB_RUN_ID")
+    if not run_id.isascii() or not run_id.isdecimal():
+        raise ReviewError("Invalid workflow run ID.")
+    current = baseline(pr)
+    states = review_state(api.pages(f"{path}/reviews"), reviewer)
+    if any(state["run"] == run_id for state in states):
+        print("Skipped: this workflow run has already submitted a review.")
+        return
+    previous = states[-1] if states else None
+    if previous and (previous["base"], previous["head"]) == current and event.get("action") in {
+        "opened", "ready_for_review"
+    }:
+        print("Skipped: this ready revision has already been reviewed.")
+        return
+
+    required = verified_checks()
+    copilot_token = env("COPILOT_GITHUB_TOKEN")
+    review_token = env("REVIEW_TOKEN") if reviewer == "ifx-makers-bot" else env("GITHUB_TOKEN")
+    if copilot_token == review_token:
+        raise ReviewError("Copilot and GitHub posting must use different credentials.")
+    writer = GitHub(review_token)
+    if reviewer == "ifx-makers-bot" and writer.get("/user")["login"].casefold() != reviewer:
+        raise ReviewError("The posting credential does not belong to ifx-makers-bot.")
+    resolved = set(previous["resolved"]) if previous else set()
+    comments = list(api.pages(f"{path}/comments"))
+    threads = threads_for(comments, reviewer, resolved)
+    full, anchors = pr_patches(api, path, pr["changed_files"])
+    if not anchors:
+        raise ReviewError("The PR has no reviewable diff.")
+    incremental = delta_patches(api, repo, previous, current)
+    delta, review_lines = full, anchors
+    if incremental is not None:
+        delta, delta_lines = incremental
+        review_lines = delta_anchors(api, repo, previous, anchors, delta, delta_lines)
+        if review_lines is None:
+            print("Using the full PR diff: the prior removal anchors could not be verified.")
+            delta, review_lines = full, anchors
+    if delta or threads:
+        description, specs = spec_context(api, repo, pr)
+        data = {
+            "title": pr["title"],
+            "description": description,
+            "related_specs": specs,
+            "diff": delta,
+            "anchors": sorted(review_lines),
+            "target_standards": target_context(api, repo, current[0], delta),
+            "earlier_context": {thread["path"]: full.get(thread["path"]) for thread in threads.values()},
+            "threads": list(threads.values()),
+        }
+        skill = Path(env("REVIEW_SKILL_FILE")).resolve(strict=True)
+        result = assess(data, skill, copilot_token)
+        findings, replies, newly_resolved, blocked, counts = validate_result(result, review_lines, threads)
+        resolved.update(newly_resolved)
+    else:
+        findings, replies, blocked, counts = [], {}, False, {"Standards": 0, "Spec": 0}
+    assert_current(api, path, repository, membership, current)
+    for ident, reply in replies.items():
+        marker = f"\n\n<!-- copilot-pr-reply: {run_id}:{ident} -->"
+        already_sent = any(
+            (comment.get("user") or {}).get("login", "").casefold() == reviewer
+            and comment.get("in_reply_to_id") == ident
+            and comment["body"].endswith(marker)
+            for comment in comments
+        )
+        if reply and not already_sent:
+            assert_current(api, path, repository, membership, current)
+            writer.post(f"{path}/comments/{ident}/replies", {"body": reply + marker})
+    checks_pass = required_checks_pass(api, repo, current[1], required)
+    assert_current(api, path, repository, membership, current)
+    summary = f"Standards findings: {counts['Standards']}. Spec findings: {counts['Spec']}."
+    if not checks_pass:
+        summary = "Required checks have not passed. See the review comments for any findings."
+    elif blocked:
+        summary = "This revision has open blockers. See the review comments."
+    elif not findings:
+        summary = "No new blockers found."
+    state = {"base": current[0], "head": current[1], "resolved": sorted(resolved), "run": run_id}
+    verdict = "APPROVE" if checks_pass and not blocked else "COMMENT"
+    payload = {
+        "event": verdict,
+        "commit_id": current[1],
+        "body": f"{summary}\n\n<!-- copilot-pr-review: {json.dumps(state, separators=(',', ':'))} -->",
+    }
+    if findings:
+        payload["comments"] = findings
+    writer.post(f"{path}/reviews", payload)
+    print(f"Submitted {verdict} after reviewing the current PR revision.")
+
+
+def assert_current(api, path, repository, membership, current):
+    fresh = api.get(path)
+    if baseline(fresh) != current or not eligible(fresh, repository, membership):
+        raise ReviewError("The PR changed during review. Request a review of the current revision.")
+
+
+if __name__ == "__main__":
+    try:
+        run()
+    except (ReviewError, KeyError, TypeError, ValueError, OSError) as exc:
+        message = str(exc) if isinstance(exc, ReviewError) else "Invalid or unavailable reviewer input."
+        sys.exit(f"Review failed: {message}")
