@@ -31,7 +31,9 @@ jobs:
     concurrency:
       group: copilot-pr-review-${{ github.event.number || github.event.inputs.pr }}
       cancel-in-progress: false
-    environment: copilot-review
+    environment:
+      name: copilot-review
+      deployment: false
     steps:
       - name: Validate the reviewer pin
         env:

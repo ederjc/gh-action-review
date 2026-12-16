@@ -5,7 +5,7 @@ This Python reviewer runs on GitHub-hosted Actions. It uses the GitHub Copilot S
 ## Set up the workflow
 
 1. Publish this reviewer to a trusted distribution repository. Permit opted-in repositories to call its reusable workflow. Copy [the caller workflow](examples/copilot-review.yml) into the target repository's `.github/workflows/` directory. Replace the owner, repository, and both revision placeholders. Pin both revisions to the **same full commit SHA**.
-2. Protect the target repository's default branch. Create a `copilot-review` environment, with deployments restricted to that branch. Only opt in if repository policy permits sending its review inputs to Copilot. Inputs can include PR descriptions, diffs, review threads, linked local issue descriptions, and target-branch standards. Do not opt in if these can contain sensitive data that cannot be sent.
+2. Protect the target repository's default branch. Create a `copilot-review` environment and restrict it to that branch. The reviewer uses the environment only to store secrets (`deployment: false`), so its runs do not create deployments. Only opt in if repository policy permits sending its review inputs to Copilot. Inputs can include PR descriptions, diffs, review threads, linked local issue descriptions, and target-branch standards. Do not opt in if these can contain sensitive data that cannot be sent.
    GitHub blocks `pull_request_target` in public repositories by default, and the run then ends with **Startup failure**. In a public repository, add an Actions policy that applies only to the caller workflow:
 
    ```sh
