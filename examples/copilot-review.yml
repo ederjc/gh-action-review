@@ -44,10 +44,11 @@ jobs:
       deployment: false
     steps:
       - uses: OWNER/REVIEWER@REVIEWER_SHA
+        env:
+          REVIEW_MODEL: ${{ vars.REVIEW_MODEL }}
         with:
-          copilot_token: ${{ secrets.COPILOT_GITHUB_TOKEN }}
-          review_token: ${{ secrets.REVIEW_TOKEN }}
-          members_token: ${{ secrets.REVIEW_MEMBERS_TOKEN }}
+          copilot_token: ${{ secrets.DES_EPE_CP_TOKEN }}
+          review_token: ${{ secrets.DES_EPE_BOT_TOKEN }}
           github_token: ${{ github.token }}
           reviewer_login: ${{ vars.REVIEWER_LOGIN }}
           required_checks: ${{ vars.REVIEW_REQUIRED_CHECKS }}

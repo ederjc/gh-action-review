@@ -1,11 +1,17 @@
+import io
 import json
 import os
 import tempfile
 import unittest
+from datetime import timedelta
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
+
+from copilot import CopilotClient, CopilotSession
+from copilot.generated.session_events import AssistantUsageCopilotUsage, AssistantUsageData
 
 import github_api as gh
+import model_worker
 import review
 
 
@@ -120,6 +126,135 @@ class DiffTests(unittest.TestCase):
         self.assertTrue(blocked)
 
 
+class ModelTests(unittest.IsolatedAsyncioTestCase):
+    def test_worker_receives_configured_model_or_fusion_default(self):
+        cases = [
+            ({}, "fusion"),
+            ({"REVIEW_MODEL": ""}, "fusion"),
+            ({"REVIEW_MODEL": "claude-sonnet-4.6"}, "claude-sonnet-4.6"),
+        ]
+        for environment, expected in cases:
+            with (
+                self.subTest(environment=environment),
+                patch.dict(os.environ, {"REVIEW_TOKEN": "writer-token", **environment}, clear=True),
+                patch.object(review.subprocess, "run", return_value=Mock(stdout="{}")) as run,
+            ):
+                review.assess({}, Path("SKILL.md"), "github_pat_test")
+                worker_env = run.call_args.kwargs["env"]
+                self.assertEqual(expected, worker_env["REVIEW_MODEL"])
+                self.assertNotIn("writer-token", worker_env.values())
+
+    async def test_both_sessions_use_selected_model_and_only_fusion_gets_standard_tier(self):
+        with tempfile.TemporaryDirectory() as directory:
+            skill = Path(directory) / "SKILL.md"
+            skill.write_text("---\nname: code-review\n---\n")
+            for model, tier in [("fusion", {"fusion_tier": "standard"}), ("claude-sonnet-4.6", None)]:
+                with self.subTest(model=model):
+                    client = Mock(spec=CopilotClient)
+                    session = Mock(spec=CopilotSession)
+                    session.send_and_wait_typed.return_value = model_worker.Result(findings=[], threads=[])
+                    client.create_session.return_value = session
+                    environment = {
+                        "COPILOT_GITHUB_TOKEN": "github_pat_test", "REVIEW_MODEL": model,
+                        "REVIEW_USAGE_PATH": str(Path(directory) / "usage.json"),
+                    }
+                    with (
+                        patch.object(model_worker, "CopilotClient", return_value=client),
+                        patch.dict(os.environ, environment, clear=True),
+                        patch("sys.argv", ["model_worker.py", str(skill)]),
+                        patch("sys.stdin", io.StringIO('{"threads": []}')),
+                        patch("sys.stdout", new_callable=io.StringIO),
+                    ):
+                        await model_worker.main()
+                    self.assertEqual(2, client.create_session.await_count)
+                    for call in client.create_session.await_args_list:
+                        self.assertEqual(model, call.kwargs["model"])
+                        self.assertEqual(tier, call.kwargs["capi"])
+
+    async def test_worker_saves_usage_of_each_axis_even_when_a_session_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            skill = Path(directory) / "SKILL.md"
+            skill.write_text("---\nname: code-review\n---\n")
+            usage_file = Path(directory) / "usage.json"
+            sessions = []
+
+            def create_session(**kwargs):
+                session = Mock(spec=CopilotSession)
+                handlers = []
+                session.on.side_effect = handlers.append
+
+                async def send(*args, **kwargs):
+                    data = AssistantUsageData(
+                        model="claude-opus-4.6", input_tokens=100, output_tokens=20,
+                        copilot_usage=AssistantUsageCopilotUsage(total_nano_aiu=5.0),
+                        duration=timedelta(seconds=2),
+                    )
+                    handlers[0](Mock(data=data))
+                    if len(sessions) == 2:
+                        raise TimeoutError
+                    return model_worker.Result(findings=[], threads=[])
+
+                session.send_and_wait_typed.side_effect = send
+                sessions.append(session)
+                return session
+
+            client = Mock(spec=CopilotClient)
+            client.create_session.side_effect = create_session
+            environment = {
+                "COPILOT_GITHUB_TOKEN": "github_pat_test", "REVIEW_MODEL": "fusion",
+                "REVIEW_USAGE_PATH": str(usage_file),
+            }
+            with (
+                patch.object(model_worker, "CopilotClient", return_value=client),
+                patch.dict(os.environ, environment, clear=True),
+                patch("sys.argv", ["model_worker.py", str(skill)]),
+                patch("sys.stdin", io.StringIO('{"threads": []}')),
+                self.assertRaises(ExceptionGroup),
+            ):
+                await model_worker.main()
+            calls = json.loads(usage_file.read_text())
+            self.assertEqual(["Spec", "Standards"], sorted(call["axis"] for call in calls))
+            self.assertEqual({"claude-opus-4.6"}, {call["model"] for call in calls})
+            self.assertEqual([5.0, 5.0], [call["nano_aiu"] for call in calls])
+            self.assertEqual([2000, 2000], [call["duration_ms"] for call in calls])
+
+    def test_failed_worker_still_produces_a_usage_record(self):
+        call_entry = {"axis": "Standards", "model": "gpt-5", "input_tokens": 100, "output_tokens": 20,
+                      "nano_aiu": 5.0, "cost": None}
+
+        def worker(*args, **kwargs):
+            Path(kwargs["env"]["REVIEW_USAGE_PATH"]).write_text(json.dumps([call_entry, call_entry]))
+            raise review.subprocess.CalledProcessError(1, "worker")
+
+        with tempfile.TemporaryDirectory() as directory:
+            record_file = Path(directory) / "usage.json"
+            with (
+                patch.dict(os.environ, {"REVIEW_USAGE_FILE": str(record_file)}, clear=True),
+                patch.dict(review.usage, clear=True),
+                patch.object(review.subprocess, "run", side_effect=worker),
+            ):
+                with self.assertRaises(review.ReviewError):
+                    review.assess({}, Path("SKILL.md"), "github_pat_test")
+                review.write_usage("failed")
+            record = json.loads(record_file.read_text())
+        self.assertEqual("failed", record["outcome"])
+        self.assertEqual("fusion", record["configured_model"])
+        self.assertEqual(
+            {"calls": 2, "input_tokens": 200, "output_tokens": 40, "nano_aiu": 10.0, "cost": 0},
+            {key: record["totals"][key] for key in ("calls", "input_tokens", "output_tokens", "nano_aiu", "cost")},
+        )
+
+    def test_no_usage_record_without_a_model_call(self):
+        with tempfile.TemporaryDirectory() as directory:
+            record_file = Path(directory) / "usage.json"
+            with (
+                patch.dict(os.environ, {"REVIEW_USAGE_FILE": str(record_file)}, clear=True),
+                patch.dict(review.usage, clear=True),
+            ):
+                review.write_usage("skipped")
+            self.assertFalse(record_file.exists())
+
+
 class ReviewFlowTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -138,20 +273,21 @@ class ReviewFlowTests(unittest.TestCase):
         self.api = Mock()
         self.writer = Mock()
         self.writer.get.return_value = {"login": "ifx-makers-bot"}
-        self.enterContext(patch.object(review, "GitHub", side_effect=[self.api, self.writer]))
+        self.github = self.enterContext(patch.object(review, "GitHub", side_effect=[self.api, self.writer]))
         self.assess = self.enterContext(patch.object(review, "assess"))
         self.api.get.side_effect = self.get
         self.reviews, self.comments = [], []
         self.api.pages.side_effect = lambda path: iter(self.reviews if path.endswith("/reviews") else self.comments)
         self.current = pr()
+        self.path = PATH
 
     def write_event(self):
         self.event_file.write_text(json.dumps(self.event))
 
     def get(self, path, *, missing=False):
-        if path == PATH:
+        if path == self.path:
             return self.current
-        if path == f"{PATH}/files?per_page=100":
+        if path == f"{self.path}/files?per_page=100":
             return [FILE]
         if "/compare/" in path:
             return {"status": "ahead", "files": [FILE]}
@@ -173,6 +309,33 @@ class ReviewFlowTests(unittest.TestCase):
         self.assertEqual(self.current["body"], inputs["description"])
         self.assertEqual(self.env["COPILOT_GITHUB_TOKEN"], token)
         self.assertNotIn(self.env["REVIEW_TOKEN"], json.dumps(inputs))
+
+    def test_infineon_membership_uses_bot_pat_in_both_review_modes(self):
+        repository = "infineon/test"
+        self.current = pr(repository, "member")
+        self.path = f"/repos/{repository}/pulls/4"
+        self.assess.return_value = assessment()
+        for reviewer, posting_key in [("ifx-makers-bot", "REVIEW_TOKEN"), ("github-actions[bot]", "GITHUB_TOKEN")]:
+            with (
+                self.subTest(reviewer=reviewer),
+                patch.dict(os.environ, {"GITHUB_REPOSITORY": repository, "REVIEWER_LOGIN": reviewer}),
+                patch.object(gh, "GitHub") as membership,
+            ):
+                self.github.reset_mock(side_effect=True)
+                self.github.side_effect = [self.api, self.writer]
+                self.writer.reset_mock()
+                membership.return_value.get.return_value = True
+                review.run()
+                self.assertGreaterEqual(membership.call_count, 2)
+                self.assertEqual(
+                    membership.call_args_list, [call(self.env["REVIEW_TOKEN"])] * membership.call_count,
+                )
+                self.assertEqual(
+                    self.github.call_args_list,
+                    [call(self.env["GITHUB_TOKEN"]), call(self.env[posting_key])],
+                )
+                self.writer.post.assert_called_once()
+                self.assertEqual(f"{self.path}/reviews", self.writer.post.call_args.args[0])
 
     def test_rerequest_replies_to_fixed_thread_and_approves(self):
         self.event.update(action="review_requested", requested_reviewer={"login": "ifx-makers-bot"})

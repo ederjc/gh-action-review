@@ -6,10 +6,7 @@ inputs:
     description: Fine-grained PAT with Copilot Requests access
     required: true
   review_token:
-    description: Credential of the review identity (not used in the github-actions[bot] mode)
-    required: false
-  members_token:
-    description: Credential that can read Infineon organization membership
+    description: Bot PAT for Infineon membership checks and for posting as ifx-makers-bot
     required: false
   github_token:
     description: Workflow token with read access to the PR, checks, and statuses
@@ -23,6 +20,10 @@ inputs:
   data_approved:
     description: Must be true after the repository has approved sending review data to Copilot
     required: true
+  usage_retention_days:
+    description: Days to keep the copilot-review-usage artifact (0 uses the repository default)
+    required: false
+    default: '90'
 
 runs:
   using: composite
@@ -47,9 +48,19 @@ runs:
         COPILOT_GITHUB_TOKEN: ${{ inputs.copilot_token }}
         GITHUB_TOKEN: ${{ inputs.github_token }}
         REVIEW_TOKEN: ${{ inputs.review_token }}
-        REVIEW_MEMBERS_TOKEN: ${{ inputs.members_token }}
         REVIEW_DATA_APPROVED: ${{ inputs.data_approved }}
         REVIEWER_LOGIN: ${{ inputs.reviewer_login }}
         REVIEW_REQUIRED_CHECKS: ${{ inputs.required_checks }}
         REVIEW_SKILL_FILE: ${{ github.workspace }}/review-skill/skills/engineering/code-review/SKILL.md
-      run: python "${{ github.action_path }}/review.py"
+        REVIEW_USAGE_FILE: ${{ runner.temp }}/copilot-review-usage/usage.json
+      run: |
+        mkdir -p "$(dirname "$REVIEW_USAGE_FILE")"
+        python "${{ github.action_path }}/review.py"
+    - name: Upload Copilot usage record
+      if: ${{ !cancelled() }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: copilot-review-usage-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/copilot-review-usage/usage.json
+        if-no-files-found: ignore
+        retention-days: ${{ inputs.usage_retention_days }}

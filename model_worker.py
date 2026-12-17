@@ -7,6 +7,7 @@ from typing import Literal
 
 from copilot import CopilotClient
 from copilot.generated.rpc import PermissionDecisionReject
+from copilot.generated.session_events import AssistantUsageData
 from pydantic import BaseModel, ConfigDict
 
 
@@ -39,7 +40,37 @@ def deny(request, invocation):
     return PermissionDecisionReject(feedback="This review cannot use tools.")
 
 
-async def assess(client, axis, data, skill):
+def usage_entry(axis, data):
+    def ms(value):
+        return round(value.total_seconds() * 1000) if value is not None else None
+
+    fusion = data.fusion
+    return {
+        "axis": axis,
+        "model": data.model,
+        "reasoning_effort": data.reasoning_effort,
+        "input_tokens": data.input_tokens,
+        "output_tokens": data.output_tokens,
+        "cache_read_tokens": data.cache_read_tokens,
+        "cache_write_tokens": data.cache_write_tokens,
+        "reasoning_tokens": data.reasoning_tokens,
+        "nano_aiu": data.copilot_usage.total_nano_aiu if data.copilot_usage else None,
+        "cost": data.cost,
+        "duration_ms": ms(data.duration),
+        "fusion_phase": fusion.phase_kind if fusion else None,
+        "fusion_source_model": fusion.source_model if fusion else None,
+    }
+
+
+def record_usage(session, axis, calls):
+    def handle(event):
+        if isinstance(event.data, AssistantUsageData):
+            calls.append(usage_entry(axis, event.data))
+
+    session.on(handle)
+
+
+async def assess(client, axis, data, skill, *, model: str, calls: list):
     system = f"""You are the {axis} reviewer. Apply only that axis of this trusted code review skill:
 
 {skill}
@@ -66,7 +97,8 @@ response to a developer. Use an empty reply otherwise. Use GitHub Markdown and
 short ASD-STE100 sentences. Do not use mentions, URLs, external images, or HTML.
 """
     session = await client.create_session(
-        model="auto",
+        model=model,
+        capi={"fusion_tier": "standard"} if model == "fusion" else None,
         system_message={"mode": "replace", "content": system},
         available_tools=[],
         on_permission_request=deny,
@@ -78,6 +110,7 @@ short ASD-STE100 sentences. Do not use mentions, URLs, external images, or HTML.
         skip_custom_instructions=True,
         request_extensions=False,
     )
+    record_usage(session, axis, calls)
     try:
         return (await session.send_and_wait_typed(json.dumps(data), Result, timeout=180)).model_dump()
     finally:
@@ -91,23 +124,29 @@ async def main():
     skill = Path(sys.argv[1]).read_text()
     if not skill.startswith("---\nname: code-review\n") or len(skill) > 20_000:
         raise ValueError("Invalid trusted review skill.")
+    model = os.environ["REVIEW_MODEL"]
     data = json.load(sys.stdin)
     client = CopilotClient(
         github_token=token, use_logged_in_user=False, mode="empty",
         base_directory=os.getcwd(),
     )
+    calls = []
+    usage_file = Path(os.environ["REVIEW_USAGE_PATH"])
     await client.start()
     try:
         async with asyncio.TaskGroup() as group:
-            standards = group.create_task(assess(client, "Standards", data, skill))
+            standards = group.create_task(
+                assess(client, "Standards", data, skill, model=model, calls=calls)
+            )
             spec = group.create_task(
                 assess(client, "Spec", {
                     **data, "previous_findings": [item["body"] for item in data["threads"]],
                     "threads": [], "earlier_context": {},
-                }, skill)
+                }, skill, model=model, calls=calls)
             )
     finally:
         await client.stop()
+        usage_file.write_text(json.dumps(calls))
     print(json.dumps({"Standards": standards.result(), "Spec": spec.result()}))
 
 

@@ -4,6 +4,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 from github_api import (
@@ -17,6 +18,30 @@ REVIEW_MARKER = re.compile(r"\n\n<!-- copilot-pr-review: (\{[^\n]*\}) -->$")
 FINDING_MARKER = "\n\n<!-- copilot-pr-finding -->"
 FINDING_PREFIX = re.compile(r"^\*\*(?:Standards|Spec)\*\* · (Blocker|Finding): ")
 UNSAFE_MARKDOWN = re.compile(r"</?[a-z!]|https?://|!\[|\]\(|\]\[|(?<!\w)@[\w-]", re.I)
+USAGE_TOTALS = (
+    "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
+    "reasoning_tokens", "nano_aiu", "cost",
+)
+# One usage record per run that calls the model; written to REVIEW_USAGE_FILE.
+usage = {}
+
+
+def write_usage(outcome):
+    path = os.environ.get("REVIEW_USAGE_FILE")
+    if not path or "calls" not in usage:
+        return
+    calls = usage["calls"]
+    totals = {
+        key: sum(call[key] for call in calls if call.get(key) is not None) for key in USAGE_TOTALS
+    }
+    record = {
+        "schema": 1,
+        **usage,
+        "outcome": outcome,
+        "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "totals": {"calls": len(calls), **totals},
+    }
+    Path(path).write_text(json.dumps(record, indent=2) + "\n")
 
 
 def env(name):
@@ -152,7 +177,11 @@ def validate_result(result, anchors, threads):
 def assess(data, skill, token):
     if not token.startswith("github_pat_") or len(token) <= len("github_pat_"):
         raise ReviewError("COPILOT_GITHUB_TOKEN must be a fine-grained PAT.")
+    model = os.environ.get("REVIEW_MODEL", "").strip() or "fusion"
+    print(f"Configured review model: {model!r}.")
+    usage.update(configured_model=model, calls=[])
     with tempfile.TemporaryDirectory(prefix="copilot-review-") as directory:
+        usage_path = Path(directory) / "usage.json"
         process_env = {
             "PATH": os.defpath,
             "HOME": directory,
@@ -160,6 +189,8 @@ def assess(data, skill, token):
             "XDG_CONFIG_HOME": directory,
             "XDG_CACHE_HOME": directory,
             "COPILOT_GITHUB_TOKEN": token,
+            "REVIEW_MODEL": model,
+            "REVIEW_USAGE_PATH": str(usage_path),
         }
         try:
             output = subprocess.run(
@@ -173,6 +204,11 @@ def assess(data, skill, token):
             raise ReviewError(
                 "The Copilot SDK did not return a valid review. Check PAT access, model availability, and skill configuration."
             ) from None
+        finally:
+            try:
+                usage["calls"] = json.loads(usage_path.read_text())
+            except (OSError, ValueError):
+                pass
     return json.loads(output)
 
 
@@ -205,8 +241,8 @@ def run():
     path = f"{repo}/pulls/{number}"
     api = GitHub(env("GITHUB_TOKEN"))
     pr = api.get(path)
-    membership = os.environ.get("REVIEW_MEMBERS_TOKEN")
-    if pr["user"]["login"].casefold() == reviewer or not eligible(pr, repository, membership):
+    bot_token = os.environ.get("REVIEW_TOKEN")
+    if pr["user"]["login"].casefold() == reviewer or not eligible(pr, repository, bot_token):
         print("Skipped: PR eligibility was not verified.")
         return
     run_id = env("GITHUB_RUN_ID")
@@ -227,8 +263,8 @@ def run():
     required = verified_checks()
     copilot_token = env("COPILOT_GITHUB_TOKEN")
     review_token = env("REVIEW_TOKEN") if reviewer == "ifx-makers-bot" else env("GITHUB_TOKEN")
-    if copilot_token == review_token:
-        raise ReviewError("Copilot and GitHub posting must use different credentials.")
+    if copilot_token in (bot_token, review_token):
+        raise ReviewError("Copilot and GitHub review operations must use different credentials.")
     writer = GitHub(review_token)
     if reviewer == "ifx-makers-bot" and writer.get("/user")["login"].casefold() != reviewer:
         raise ReviewError("The posting credential does not belong to ifx-makers-bot.")
@@ -259,12 +295,18 @@ def run():
             "threads": list(threads.values()),
         }
         skill = Path(env("REVIEW_SKILL_FILE")).resolve(strict=True)
+        usage.update(
+            repository=repository, pr=number, run_id=run_id,
+            run_attempt=os.environ.get("GITHUB_RUN_ATTEMPT"), base=current[0], head=current[1],
+            review_kind="full" if delta is full else "delta",
+            started_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        )
         result = assess(data, skill, copilot_token)
         findings, replies, newly_resolved, blocked, counts = validate_result(result, review_lines, threads)
         resolved.update(newly_resolved)
     else:
         findings, replies, blocked, counts = [], {}, False, {"Standards": 0, "Spec": 0}
-    assert_current(api, path, repository, membership, current)
+    assert_current(api, path, repository, bot_token, current)
     for ident, reply in replies.items():
         marker = f"\n\n<!-- copilot-pr-reply: {run_id}:{ident} -->"
         already_sent = any(
@@ -274,10 +316,10 @@ def run():
             for comment in comments
         )
         if reply and not already_sent:
-            assert_current(api, path, repository, membership, current)
+            assert_current(api, path, repository, bot_token, current)
             writer.post(f"{path}/comments/{ident}/replies", {"body": reply + marker})
     checks_pass = required_checks_pass(api, repo, current[1], required)
-    assert_current(api, path, repository, membership, current)
+    assert_current(api, path, repository, bot_token, current)
     summary = f"Standards findings: {counts['Standards']}. Spec findings: {counts['Spec']}."
     if not checks_pass:
         summary = "Required checks have not passed. See the review comments for any findings."
@@ -296,6 +338,7 @@ def run():
         payload["comments"] = findings
     writer.post(f"{path}/reviews", payload)
     print(f"Submitted {verdict} after reviewing the current PR revision.")
+    return verdict
 
 
 def assert_current(api, path, repository, membership, current):
@@ -305,8 +348,14 @@ def assert_current(api, path, repository, membership, current):
 
 
 if __name__ == "__main__":
+    outcome = "failed"
     try:
-        run()
+        outcome = run() or "skipped"
     except (ReviewError, KeyError, TypeError, ValueError, OSError) as exc:
         message = str(exc) if isinstance(exc, ReviewError) else "Invalid or unavailable reviewer input."
         sys.exit(f"Review failed: {message}")
+    finally:
+        try:
+            write_usage(outcome)
+        except OSError as exc:
+            print(f"Could not write the usage record: {exc}", file=sys.stderr)

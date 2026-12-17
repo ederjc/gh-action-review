@@ -5,7 +5,7 @@ This Python reviewer runs on GitHub-hosted Actions. It uses the GitHub Copilot S
 ## Set up the workflow
 
 1. Publish this reviewer to a trusted distribution repository. Copy [the caller workflow](examples/copilot-review.yml) into the target repository's `.github/workflows/` directory. Replace `OWNER/REVIEWER` and pin `REVIEWER_SHA` to a full commit SHA. The caller job owns the `copilot-review` environment, because a reusable workflow cannot read the caller's environment secrets. If the distribution repository is private, allow Actions access from the opted-in repositories in its settings.
-2. Protect the target repository's default branch. Create a `copilot-review` environment and restrict it to that branch. The reviewer uses the environment only to store secrets (`deployment: false`), so its runs do not create deployments. Only opt in if repository policy permits sending its review inputs to Copilot. Inputs can include PR descriptions, diffs, review threads, linked local issue descriptions, and target-branch standards. Do not opt in if these can contain sensitive data that cannot be sent.
+2. Protect the target repository's default branch. Create a `copilot-review` environment and restrict it to that branch. The caller sets `deployment: false`, so its runs do not create deployments. Only opt in if repository policy permits sending its review inputs to Copilot. Inputs can include PR descriptions, diffs, review threads, linked local issue descriptions, and target-branch standards. Do not opt in if these can contain sensitive data that cannot be sent.
    GitHub blocks `pull_request_target` in public repositories by default, and the run then ends with **Startup failure**. In a public repository, add an Actions policy that applies only to the caller workflow:
 
    ```sh
@@ -16,13 +16,14 @@ This Python reviewer runs on GitHub-hosted Actions. It uses the GitHub Copilot S
    EOF
    ```
 
-3. Configure the following environment secrets. Do not put an existing personal login token in the workflow or use the same token for two roles.
+3. Configure these as organization Actions secrets with **Selected repositories** access. Grant each opted-in repository access to both secrets. Organization secrets are not restricted by the `copilot-review` environment's branch rules. For the personal pilot, configure the secrets in the repository's `copilot-review` environment instead. Keep the two credentials separate.
 
    | Secret | Purpose |
    | --- | --- |
-   | `COPILOT_GITHUB_TOKEN` | Required fine-grained PAT with **Copilot Requests** access and a Copilot-enabled owner. The reviewer does not fall back to a logged-in user. |
-   | `REVIEW_TOKEN` | Separate `ifx-makers-bot` credential, authorized by its owner and scoped to the target repository with **Pull requests: write**. Not used in the Actions bot mode. |
-   | `REVIEW_MEMBERS_TOKEN` | For Infineon repositories. An authorized Infineon credential with **Members: read**, able to verify private membership. Not needed in the personal pilot. |
+   | `DES_EPE_CP_TOKEN` | Fine-grained PAT with **Copilot Requests** access and a Copilot-enabled owner. The reviewer does not fall back to a logged-in user. |
+   | `DES_EPE_BOT_TOKEN` | PAT from `ifx-makers-bot`. It posts reviews as `ifx-makers-bot` and verifies Infineon membership even in the Actions bot fallback. For a classic PAT on private Infineon repositories, use `repo` and `read:org`, and authorize SAML SSO if required. To post reviews, the bot needs write access to the target repository. To verify private membership, it must be an organization member. |
+
+   When updating an existing caller, change the secret references and remove `members_token` when you update the action pin.
 
 4. Configure repository variables:
 
@@ -30,7 +31,31 @@ This Python reviewer runs on GitHub-hosted Actions. It uses the GitHub Copilot S
    | --- | --- |
    | `REVIEW_DATA_APPROVED` | `true` to opt in after the data review. |
    | `REVIEWER_LOGIN` | `ifx-makers-bot` (recommended), or `github-actions[bot]` if repository policy permits. |
+   | `REVIEW_MODEL` | Optional Copilot model ID, for example `claude-sonnet-4.6`. If unset or blank, both review sessions use Copilot Fusion Standard (`fusion`). Other models use their default effort. |
    | `REVIEW_REQUIRED_CHECKS` | Explicit JSON array of required **CI check or commit status names**. Keep it in sync with GitHub, for example `["unit-tests"]`. Use `[]` only if no CI check is required. Do not include this reviewer. |
+
+The caller passes `REVIEW_MODEL` as an environment variable. The run log shows the configured model ID, not the underlying model selected by Fusion.
+
+### Usage records
+
+Each run that calls a model uploads the artifact `copilot-review-usage-<run_id>-<run_attempt>` with one `usage.json` file. Failed runs also upload one, because model calls cost money even when the review is not posted. Runs that skip the PR upload nothing. Set the action input `usage_retention_days` to change the retention (default 90 days).
+
+```json
+{
+  "schema": 1,
+  "configured_model": "fusion",
+  "repository": "owner/repo", "pr": 4, "run_id": "123", "run_attempt": "1",
+  "base": "<sha>", "head": "<sha>", "review_kind": "full",
+  "started_at": "...", "finished_at": "...", "outcome": "APPROVE",
+  "calls": [{"axis": "Standards", "model": "<actual model>", "input_tokens": 0, "output_tokens": 0,
+             "cache_read_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0,
+             "nano_aiu": 0, "cost": null, "duration_ms": 0, "fusion_phase": null, "fusion_source_model": null}],
+  "totals": {"calls": 1, "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0,
+             "cache_write_tokens": 0, "reasoning_tokens": 0, "nano_aiu": 0, "cost": 0}
+}
+```
+
+`outcome` is `APPROVE`, `COMMENT`, or `failed`. Each entry in `calls` is one model API call. `model` is the model that ran. With Fusion, `fusion_phase` and `fusion_source_model` show which phase made the call. `nano_aiu` (Copilot AI units × 10⁻⁹) and `cost` come from experimental SDK fields and can be empty. Use them as estimates and compare them with the GitHub billing report. To collect the records, list the artifacts with `gh api repos/<owner>/<repo>/actions/artifacts --paginate` and download those whose name starts with `copilot-review-usage-`.
 
 The workflow uses trusted default-branch code on `pull_request_target`. Do not add a checkout of the PR head, execute PR code, or pass the review token to a model process. The model receives bounded data in an empty SDK session with no tools or repository settings. Unsupported or incomplete diffs fail visibly instead of producing an approval.
 
