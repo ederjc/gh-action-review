@@ -282,13 +282,13 @@ def run():
     resolved = set(previous["resolved"]) if previous else set()
     comments = list(api.pages(f"{path}/comments"))
     threads = threads_for(comments, reviewer, resolved)
-    full, anchors = pr_patches(api, path, pr["changed_files"])
-    if not anchors:
+    full, anchors, unreviewable = pr_patches(api, path, pr["changed_files"], *current)
+    if not anchors and not threads and not unreviewable:
         raise ReviewError("The PR has no reviewable diff.")
     incremental = delta_patches(api, repo, previous, current)
     delta, review_lines = full, anchors
     if incremental is not None:
-        delta, delta_lines = incremental
+        delta, delta_lines, _ = incremental
         review_lines = delta_anchors(api, repo, previous, anchors, delta, delta_lines)
         if review_lines is None:
             print("Using the full PR diff: the prior removal anchors could not be verified.")
@@ -338,8 +338,13 @@ def run():
         summary = "This revision has open blockers. See the review comments."
     elif not findings:
         summary = "No new blockers found."
+    if unreviewable:
+        summary += (
+            f" Review incomplete: GitHub did not provide a patch for "
+            f"{len(unreviewable)} changed file(s). No automatic approval."
+        )
     state = {"base": current[0], "head": current[1], "resolved": sorted(resolved), "run": run_id}
-    verdict = "APPROVE" if checks_pass and not blocked else "COMMENT"
+    verdict = "APPROVE" if checks_pass and not blocked and not unreviewable else "COMMENT"
     payload = {
         "event": verdict,
         "commit_id": current[1],

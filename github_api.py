@@ -1,4 +1,5 @@
 import base64
+import difflib
 import json
 import re
 from urllib.error import HTTPError, URLError
@@ -9,6 +10,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 ORG = "Infineon"
 MAX_FILES = 80
 MAX_DIFF_BYTES = 90_000
+MAX_TEXT_FILE_BYTES = 5_000_000
 SHA = re.compile(r"[a-f0-9]{40}")
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
@@ -157,29 +159,88 @@ def change_lines(file):
     return changes
 
 
-def patches(files):
+def file_text(api, repo, path, ref):
+    document = api.get(
+        f"{repo}/contents/{quote(path)}?ref={quote(ref, safe='')}", missing=True
+    )
+    if not isinstance(document, dict) or document.get("type") != "file":
+        return None
+    sha = document.get("sha", "")
+    if not isinstance(sha, str) or not SHA.fullmatch(sha):
+        return None
+    blob = api.get(f"{repo}/git/blobs/{sha}", missing=True)
+    if (
+        not isinstance(blob, dict)
+        or blob.get("encoding") != "base64"
+        or not isinstance(blob.get("content"), str)
+    ):
+        return None
+    try:
+        content = base64.b64decode(blob.get("content", ""))
+        if len(content) > MAX_TEXT_FILE_BYTES or b"\0" in content:
+            return None
+        return content.decode("utf-8")
+    except (TypeError, ValueError, UnicodeDecodeError):
+        return None
+
+
+def reconstructed_patch(api, repo, file, base, head):
+    old_path = file.get("previous_filename", file["filename"])
+    old = file_text(api, repo, old_path, base)
+    new = file_text(api, repo, file["filename"], head)
+    if old is None and file["status"] == "added":
+        old = ""
+    if new is None and file["status"] == "removed":
+        new = ""
+    if old is None or new is None:
+        return None
+    diff = list(difflib.unified_diff(
+        old.splitlines(), new.splitlines(), fromfile="", tofile="", n=3, lineterm=""
+    ))
+    if len(diff) < 3:
+        return None
+    patch = "\n".join(diff[2:])
+    if not patch or len(patch.encode()) > MAX_DIFF_BYTES:
+        return None
+    return patch
+
+
+def patches(files, *, api=None, repo=None, base=None, head=None):
     if len(files) > MAX_FILES:
         raise ReviewError("The PR exceeds the changed-file limit.")
     data = {}
     anchors = set()
+    unreviewable = []
+    seen = set()
     for file in files:
         path = file["filename"]
-        if path in data:
+        if path in seen:
             raise ReviewError("GitHub returned a duplicate changed path.")
-        data[path] = file.get("patch", "")
+        seen.add(path)
+        if not file.get("patch"):
+            patch = (
+                reconstructed_patch(api, repo, file, base, head)
+                if api and repo and base and head else None
+            )
+            if patch is None:
+                unreviewable.append(path)
+                continue
+            file = {**file, "patch": patch}
+        data[path] = file["patch"]
         anchors.update((path, side, line) for side, line in change_lines(file))
     if len(json.dumps(data).encode()) > MAX_DIFF_BYTES:
         raise ReviewError("The diff exceeds the review size limit.")
-    return data, anchors
+    return data, anchors, unreviewable
 
 
-def pr_patches(api, path, count):
+def pr_patches(api, path, count, base, head):
     if count > MAX_FILES:
         raise ReviewError("The PR exceeds the changed-file limit.")
     files = api.get(f"{path}/files?per_page=100")
     if len(files) != count:
         raise ReviewError("GitHub did not return every changed file.")
-    return patches(files)
+    repo = path.rsplit("/pulls/", 1)[0]
+    return patches(files, api=api, repo=repo, base=base, head=head)
 
 
 def delta_patches(api, repo, previous, current):
@@ -187,7 +248,7 @@ def delta_patches(api, repo, previous, current):
         return None
     old, new = previous["head"], current[1]
     if old == new:
-        return {}, set()
+        return {}, set(), []
     comparison = api.get(f"{repo}/compare/{old}...{new}?per_page=1", missing=True)
     if not comparison or comparison["status"] != "ahead":
         return None
@@ -195,11 +256,13 @@ def delta_patches(api, repo, previous, current):
     if files is None or len(files) > MAX_FILES:
         return None
     try:
-        data, lines = patches(files)
+        data, lines, unreviewable = patches(
+            files, api=api, repo=repo, base=current[0], head=current[1]
+        )
     except ReviewError as exc:
         print(f"Using the full PR diff: {exc}")
         return None
-    return data, lines
+    return data, lines, unreviewable
 
 
 def delta_anchors(api, repo, previous, current_anchors, delta, delta_lines):
@@ -212,7 +275,9 @@ def delta_anchors(api, repo, previous, current_anchors, delta, delta_lines):
     if not comparison or comparison.get("files") is None:
         return None
     try:
-        _, old_anchors = patches(comparison["files"])
+        _, old_anchors, _ = patches(
+            comparison["files"], api=api, repo=repo, base=previous["base"], head=previous["head"]
+        )
     except ReviewError as exc:
         print(f"Using the full PR diff: {exc}")
         return None

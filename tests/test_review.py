@@ -67,12 +67,40 @@ class EligibilityTests(unittest.TestCase):
 
 class DiffTests(unittest.TestCase):
     def test_only_additions_and_deletions_are_valid_anchors(self):
-        _, lines = gh.patches([FILE])
+        _, lines, unreviewable = gh.patches([FILE])
         self.assertEqual({("impl.py", "RIGHT", 2), ("impl.py", "LEFT", 2)}, lines)
+        self.assertEqual([], unreviewable)
         with self.assertRaises(gh.ReviewError):
             gh.patches([{**FILE, "patch": "@@ -1,2 +1,2 @@\n def value():\n-    return 0"}])
-        with self.assertRaises(gh.ReviewError):
-            gh.patches([{**FILE, "patch": None}])
+
+    def test_patches_skips_files_without_a_github_patch(self):
+        binary = {"filename": "image.svg", "status": "added", "additions": 49, "deletions": 0}
+        data, lines, unreviewable = gh.patches([FILE, binary])
+        self.assertEqual({"impl.py": REFERENCED}, data)
+        self.assertEqual({("impl.py", "RIGHT", 2), ("impl.py", "LEFT", 2)}, lines)
+        self.assertEqual(["image.svg"], unreviewable)
+
+    def test_patches_reconstructs_small_text_diff_from_base_and_head_blobs(self):
+        old_sha, new_sha = "d" * 40, "e" * 40
+        api = Mock()
+        api.get.side_effect = [
+            {"type": "file", "sha": old_sha},
+            {"encoding": "base64", "content": "cmV0dXJuIDAK"},  # return 0\n
+            {"type": "file", "sha": new_sha},
+            {"encoding": "base64", "content": "cmV0dXJuIDEK"},  # return 1\n
+        ]
+        modified = {
+            "filename": "impl.py", "status": "modified", "additions": 1, "deletions": 1,
+        }
+
+        data, lines, unreviewable = gh.patches(
+            [modified], api=api, repo="/repos/owner/repo", base=BASE, head=HEAD
+        )
+
+        self.assertIn("-return 0", data["impl.py"])
+        self.assertIn("+return 1", data["impl.py"])
+        self.assertEqual({("impl.py", "RIGHT", 1), ("impl.py", "LEFT", 1)}, lines)
+        self.assertEqual([], unreviewable)
 
     def test_force_push_or_moved_base_requires_a_full_review(self):
         api = Mock()
@@ -308,6 +336,7 @@ class ReviewFlowTests(unittest.TestCase):
         self.reviews, self.comments = [], []
         self.api.pages.side_effect = lambda path: iter(self.reviews if path.endswith("/reviews") else self.comments)
         self.current = pr()
+        self.files = [FILE]
         self.path = PATH
 
     def write_event(self):
@@ -317,9 +346,9 @@ class ReviewFlowTests(unittest.TestCase):
         if path == self.path:
             return self.current
         if path == f"{self.path}/files?per_page=100":
-            return [FILE]
+            return self.files
         if "/compare/" in path:
-            return {"status": "ahead", "files": [FILE]}
+            return {"status": "ahead", "files": self.files}
         if "/contents/" in path:
             return None
         raise AssertionError(path)
@@ -338,6 +367,22 @@ class ReviewFlowTests(unittest.TestCase):
         self.assertEqual(self.current["body"], inputs["description"])
         self.assertEqual(self.env["COPILOT_GITHUB_TOKEN"], token)
         self.assertNotIn(self.env["REVIEW_TOKEN"], json.dumps(inputs))
+
+    def test_missing_file_patch_is_reported_and_prevents_approval(self):
+        binary = {"filename": "image.svg", "status": "added", "additions": 49, "deletions": 0}
+        self.files = [FILE, binary]
+        self.current = {**self.current, "changed_files": 2}
+        self.assess.return_value = assessment()
+
+        review.run()
+
+        path, posted = self.writer.post.call_args.args
+        self.assertEqual(f"{PATH}/reviews", path)
+        self.assertEqual("COMMENT", posted["event"])
+        self.assertIn("Review incomplete", posted["body"])
+        inputs, _, _ = self.assess.call_args.args
+        self.assertEqual({"impl.py": REFERENCED}, inputs["diff"])
+        self.assertNotIn("image.svg", inputs["diff"])
 
     def test_infineon_membership_uses_bot_pat_in_both_review_modes(self):
         self.assess.return_value = assessment()
