@@ -38,7 +38,7 @@ The caller passes `REVIEW_MODEL` as an environment variable. The run log shows t
 
 ### Usage records
 
-Each run that calls a model uploads the artifact `copilot-review-usage-<run_id>-<run_attempt>` with one `usage.json` file. Failed runs also upload one, because model calls cost money even when the review is not posted. Runs that skip the PR upload nothing. Set the action input `usage_retention_days` to change the retention (default 90 days).
+Each run that calls a model uploads the artifact `copilot-review-usage` with one `usage.json` file. The artifact is scoped to its workflow run; the JSON includes the run ID and attempt for later aggregation. Failed runs also upload one, because model calls cost money even when the review is not posted. Runs that skip the PR upload nothing. Set the action input `usage_retention_days` to change the retention (default 90 days).
 
 ```json
 {
@@ -56,7 +56,7 @@ Each run that calls a model uploads the artifact `copilot-review-usage-<run_id>-
 }
 ```
 
-`outcome` is `APPROVE`, `COMMENT`, or `failed`. Each entry in `calls` is one model API call. `model` is the model that ran. With `fusion`, this is the model Fusion selected. `fusion_phase` and `fusion_source_model` are set only for multi-phase Fusion calls. `nano_aiu` and `sdk_cost` come from experimental SDK fields and can be empty. `sdk_cost` is **not** a dollar amount. The totals convert nano AIU to AI credits (divide by 1,000,000,000) and estimated USD (1 AI credit = $0.01). When any call lacks AI units, all three AI-unit totals are `null` rather than a misleading partial sum; the `sdk_cost` total is also `null` if any call lacks it. Use the estimate for tracking, not as the billed amount; compare it with the GitHub billing report. Schema 2 renames `cost` to `sdk_cost` and adds `ai_credits` and `estimated_cost_usd`. To collect the records, list the artifacts with `gh api repos/<owner>/<repo>/actions/artifacts --paginate` and download those whose name starts with `copilot-review-usage-`.
+`outcome` is `APPROVE`, `COMMENT`, or `failed`. Each entry in `calls` is one model API call. `model` is the model that ran. With `fusion`, this is the model Fusion selected. `fusion_phase` and `fusion_source_model` are set only for multi-phase Fusion calls. `nano_aiu` and `sdk_cost` come from experimental SDK fields and can be empty. `sdk_cost` is **not** a dollar amount. The totals convert nano AIU to AI credits (divide by 1,000,000,000) and estimated USD (1 AI credit = $0.01). When any call lacks AI units, all three AI-unit totals are `null` rather than a misleading partial sum; the `sdk_cost` total is also `null` if any call lacks it. Use the estimate for tracking, not as the billed amount; compare it with the GitHub billing report. Schema 2 renames `cost` to `sdk_cost` and adds `ai_credits` and `estimated_cost_usd`. To collect the records, list the artifacts with `gh api repos/<owner>/<repo>/actions/artifacts --paginate` and select those named `copilot-review-usage`. Older runs used names beginning with `copilot-review-usage-`.
 
 The workflow uses trusted default-branch code on `pull_request_target`. Do not add a checkout of the PR head, execute PR code, or pass the review token to a model process. The model receives bounded data in an empty SDK session with no tools or repository settings. Unsupported or incomplete diffs fail visibly instead of producing an approval.
 
