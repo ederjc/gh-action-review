@@ -7,7 +7,6 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 ORG = "Infineon"
-PILOT = "ederjc/micropython-psoc-edge"
 MAX_FILES = 80
 MAX_DIFF_BYTES = 90_000
 SHA = re.compile(r"[a-f0-9]{40}")
@@ -98,8 +97,6 @@ def eligible(pr, repository, membership_token=None):
     if not head or head["id"] != base["id"] or base["full_name"].casefold() != repository:
         return False
     author = pr["user"]["login"]
-    if repository == PILOT:
-        return author.casefold() == "ederjc"
     if repository.split("/")[0] != ORG.casefold():
         return False
     if not membership_token:

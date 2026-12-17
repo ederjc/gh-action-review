@@ -16,7 +16,7 @@ This Python reviewer runs on GitHub-hosted Actions. It uses the GitHub Copilot S
    EOF
    ```
 
-3. Configure these as organization Actions secrets with **Selected repositories** access. Grant each opted-in repository access to both secrets. Organization secrets are not restricted by the `copilot-review` environment's branch rules. For the personal pilot, configure the secrets in the repository's `copilot-review` environment instead. Keep the two credentials separate.
+3. Configure these as organization Actions secrets with **Selected repositories** access. Grant each opted-in repository access to both secrets. Organization secrets are not restricted by the `copilot-review` environment's branch rules. Keep the two credentials separate.
 
    | Secret | Purpose |
    | --- | --- |
@@ -67,9 +67,9 @@ The workflow uses trusted default-branch code on `pull_request_target`. Do not a
 - The agent uses **Approve** when no blockers remain and the configured required checks pass. Otherwise it uses **Comment** for review results. It never requests changes or changes merge rules. Keep required human approvals in place.
 - The Actions bot fallback cannot use this re-request flow. Use **Actions → Copilot PR review → Run workflow** on the default branch and enter the PR number. This mode needs `pull-requests: write` in the caller and GitHub's **Allow GitHub Actions to create and approve pull requests** setting. Do not enable that setting if repository policy forbids it.
 
-## Verify the pilot
+## Verify the reviewer
 
-The `ederjc/micropython-psoc-edge` pilot accepts only PRs by `ederjc` from a branch in that same repository. This exception is not available in other repositories. Start with a PR that contains only non-sensitive test changes. Confirm that GitHub accepts the review identity, an inline finding, a re-request (or manual fallback), a reply when the finding is fixed, and an approval after required checks pass. Do not change human merge rules to run this test.
+GitHub loads `pull_request_target` from the default branch. A PR that first adds the workflow cannot trigger its own review. After merge and opt-in, request a review on an eligible PR and check the review identity and usage artifact. Do not change merge rules for this test.
 
 Local regression tests do not need credentials:
 
