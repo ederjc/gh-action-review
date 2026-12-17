@@ -34,7 +34,10 @@ def pr(repository=REPOSITORY, author="member", *, draft=False, from_fork=False):
 
 def assessment(findings=None, threads=None):
     return {
-        "Standards": {"findings": findings or [], "threads": threads or []},
+        "Standards": {
+            "findings": [{"existing_comment_id": None, **finding} for finding in findings or []],
+            "threads": threads or [],
+        },
         "Spec": {"findings": [], "threads": []},
     }
 
@@ -119,16 +122,18 @@ class DiffTests(unittest.TestCase):
     def test_rejects_output_not_on_a_changed_line_or_with_a_mention(self):
         invalid = {"path": "impl.py", "side": "RIGHT", "line": 1, "body": "Wrong line.", "blocking": True}
         with self.assertRaisesRegex(gh.ReviewError, "outside"):
-            review.validate_result(assessment([invalid]), gh.patches([FILE])[1], {})
+            review.validate_result(assessment([invalid]), gh.patches([FILE])[1], {}, {})
         with self.assertRaisesRegex(gh.ReviewError, "invalid GitHub Markdown"):
-            review.validate_result(assessment([{**invalid, "line": 2, "body": "Notify @team."}]), gh.patches([FILE])[1], {})
+            review.validate_result(
+                assessment([{**invalid, "line": 2, "body": "Notify @team."}]), gh.patches([FILE])[1], {}, {}
+            )
 
     def test_one_comment_per_line_prefers_the_blocker(self):
         anchors = gh.patches([FILE])[1]
         finding = {"path": "impl.py", "side": "RIGHT", "line": 2, "body": "Skips the last value.", "blocking": False}
         result = assessment([finding])
-        result["Spec"]["findings"] = [{**finding, "body": "Wrong mean.", "blocking": True}]
-        findings, _, _, blocked, counts = review.validate_result(result, anchors, {})
+        result["Spec"]["findings"] = [{**finding, "body": "Wrong mean.", "blocking": True, "existing_comment_id": None}]
+        findings, _, _, blocked, counts, _ = review.validate_result(result, anchors, {}, {})
         self.assertEqual(len(findings), 1)
         self.assertIn("Blocker", findings[0]["body"])
         self.assertTrue(blocked)
@@ -149,7 +154,7 @@ class DiffTests(unittest.TestCase):
             [{"id": 10, "state": "open", "reply": ""}],
         )
         threads = {10: {"path": "impl.py", "body": "**Standards** · Blocker: " + body, "blocking": True}}
-        findings, _, _, blocked, _ = review.validate_result(result, gh.patches([FILE])[1], threads)
+        findings, _, _, blocked, _, _ = review.validate_result(result, gh.patches([FILE])[1], threads, {})
         self.assertEqual([], findings)
         self.assertTrue(blocked)
 
@@ -176,6 +181,8 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             skill = Path(directory) / "SKILL.md"
             skill.write_text("---\nname: code-review\n---\n")
+            peer_comments = [{"id": 17, "path": "impl.py", "body": "The result should be zero."}]
+            data = {"threads": [], "peer_comments": peer_comments}
             for model, tier in [("fusion", {"fusion_tier": "standard"}), ("claude-sonnet-4.6", None)]:
                 with self.subTest(model=model):
                     client = Mock(spec=CopilotClient)
@@ -190,7 +197,7 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
                         patch.object(model_worker, "CopilotClient", return_value=client),
                         patch.dict(os.environ, environment, clear=True),
                         patch("sys.argv", ["model_worker.py", str(skill)]),
-                        patch("sys.stdin", io.StringIO('{"threads": []}')),
+                        patch("sys.stdin", io.StringIO(json.dumps(data))),
                         patch("sys.stdout", new_callable=io.StringIO),
                     ):
                         await model_worker.main()
@@ -198,6 +205,10 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
                     for call in client.create_session.await_args_list:
                         self.assertEqual(model, call.kwargs["model"])
                         self.assertEqual(tier, call.kwargs["capi"])
+                    self.assertEqual(
+                        [peer_comments, peer_comments],
+                        [json.loads(request.args[0])["peer_comments"] for request in session.send_and_wait_typed.await_args_list],
+                    )
 
     async def test_worker_saves_usage_of_each_axis_even_when_a_session_fails(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -383,6 +394,69 @@ class ReviewFlowTests(unittest.TestCase):
         inputs, _, _ = self.assess.call_args.args
         self.assertEqual({"impl.py": REFERENCED}, inputs["diff"])
         self.assertNotIn("image.svg", inputs["diff"])
+
+    def test_reacts_once_to_an_agreed_blocker_and_posts_only_the_new_finding(self):
+        comment = {
+            "id": 17, "user": {"login": "teammate"}, "path": "impl.py", "side": "RIGHT", "line": 2,
+            "body": "This now returns one for empty input.",
+        }
+        self.comments.extend([
+            comment,
+            {**comment, "id": 18, "user": {"login": "ifx-makers-bot"}},
+            {**comment, "id": 19, "user": {"login": "member"}, "in_reply_to_id": 17, "body": "I will fix it."},
+            {**comment, "id": 20, "path": "unrelated.py"},
+        ])
+        finding = {"path": "impl.py", "side": "RIGHT", "line": 2, "blocking": True}
+        self.assess.return_value = assessment([
+            {**finding, "existing_comment_id": 17, "body": "Return zero for empty input."},
+            {**finding, "blocking": False, "body": "Keep the return type consistent with the nonempty case."},
+        ])
+        self.assess.return_value["Spec"]["findings"] = [
+            {**finding, "existing_comment_id": 17, "body": "The empty case violates the contract."},
+        ]
+
+        self.assertEqual("COMMENT", review.run())
+
+        peers = self.assess.call_args.args[0]["peer_comments"]
+        self.assertEqual([17], [peer["id"] for peer in peers])
+        self.assertEqual(["I will fix it."], peers[0]["replies"])
+        reaction, submission = self.writer.post.call_args_list
+        self.assertEqual(call(f"/repos/{REPOSITORY}/pulls/comments/17/reactions", {"content": "+1"}), reaction)
+        payload = submission.args[1]
+        self.assertEqual("COMMENT", payload["event"])
+        self.assertEqual(1, len(payload["comments"]))
+        self.assertIn("return type", payload["comments"][0]["body"])
+        self.assertIn('"agreed_blocker":true', payload["body"])
+
+    def test_agreed_blocker_is_rechecked_when_the_same_revision_is_requested(self):
+        self.event.update(action="review_requested", requested_reviewer={"login": "ifx-makers-bot"})
+        self.write_event()
+        state = {"base": BASE, "head": HEAD, "resolved": [], "run": "1000", "agreed_blocker": True}
+        self.reviews.append({
+            "user": {"login": "ifx-makers-bot"}, "state": "COMMENTED", "commit_id": HEAD,
+            "body": f"Open blocker.\n\n<!-- copilot-pr-review: {json.dumps(state)} -->",
+        })
+        self.comments.append({
+            "id": 17, "user": {"login": "teammate"}, "path": "impl.py", "side": "RIGHT", "line": 2,
+            "body": "The result should be zero.",
+        })
+        self.assess.return_value = assessment([{
+            "path": "impl.py", "side": "RIGHT", "line": 2, "blocking": True,
+            "existing_comment_id": 17, "body": "Return zero to preserve the contract.",
+        }])
+
+        self.assertEqual("COMMENT", review.run())
+        self.assertEqual({"impl.py": REFERENCED}, self.assess.call_args.args[0]["diff"])
+
+    def test_rejects_reaction_to_a_comment_not_in_the_review_context(self):
+        self.assess.return_value = assessment([{
+            "path": "impl.py", "side": "RIGHT", "line": 2, "blocking": False,
+            "existing_comment_id": 17, "body": "Return zero for empty input.",
+        }])
+
+        with self.assertRaisesRegex(gh.ReviewError, "unexpected peer review comment"):
+            review.run()
+        self.writer.post.assert_not_called()
 
     def test_infineon_membership_uses_bot_pat_in_both_review_modes(self):
         self.assess.return_value = assessment()

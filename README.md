@@ -63,6 +63,7 @@ The workflow uses trusted default-branch code on `pull_request_target`. Do not a
 
 - The agent reviews open, non-draft PRs from active Infineon organization members with a branch in the target repository. Infineon repositories that are themselves forks are eligible. PRs from outside forks are not.
 - A new eligible PR triggers on **Open** or **Ready for review**. Pushes do not trigger another review. Re-request `ifx-makers-bot` in **Reviewers** after changing the PR or after CI passes. The reviewer checks the delta since its last review and follows up in its existing threads. A target revision change, force-push, or unavailable delta can require a review of the full current PR diff.
+- The agent reads recent inline review comments on files it is reviewing. If it independently confirms the same issue, it adds a 👍 reaction instead of posting another inline comment. An agreed blocker prevents approval and is reassessed against the full PR diff on the next review.
 - The agent uses **Approve** when no blockers remain and the configured required checks pass. Otherwise it uses **Comment** for review results. It never requests changes or changes merge rules. Keep required human approvals in place.
 - The Actions bot fallback cannot use this re-request flow. Use **Actions → Copilot PR review → Run workflow** on the default branch and enter the PR number. This mode needs `pull-requests: write` in the caller and GitHub's **Allow GitHub Actions to create and approve pull requests** setting. Do not enable that setting if repository policy forbids it.
 
