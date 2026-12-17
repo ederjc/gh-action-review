@@ -55,7 +55,7 @@ Each run that calls a model uploads the artifact `copilot-review-usage-<run_id>-
 }
 ```
 
-`outcome` is `APPROVE`, `COMMENT`, or `failed`. Each entry in `calls` is one model API call. `model` is the model that ran. With Fusion, `fusion_phase` and `fusion_source_model` show which phase made the call. `nano_aiu` (Copilot AI units × 10⁻⁹) and `cost` come from experimental SDK fields and can be empty. Use them as estimates and compare them with the GitHub billing report. To collect the records, list the artifacts with `gh api repos/<owner>/<repo>/actions/artifacts --paginate` and download those whose name starts with `copilot-review-usage-`.
+`outcome` is `APPROVE`, `COMMENT`, or `failed`. Each entry in `calls` is one model API call. `model` is the model that ran. With `fusion`, this is the model Fusion selected. `fusion_phase` and `fusion_source_model` are set only for multi-phase Fusion calls. `nano_aiu` (Copilot AI units × 10⁻⁹) and `cost` come from experimental SDK fields and can be empty. In the pilot, `cost` was `1.0` for each call, which matches one premium request. Use these values as estimates and compare them with the GitHub billing report. To collect the records, list the artifacts with `gh api repos/<owner>/<repo>/actions/artifacts --paginate` and download those whose name starts with `copilot-review-usage-`.
 
 The workflow uses trusted default-branch code on `pull_request_target`. Do not add a checkout of the PR head, execute PR code, or pass the review token to a model process. The model receives bounded data in an empty SDK session with no tools or repository settings. Unsupported or incomplete diffs fail visibly instead of producing an approval.
 
