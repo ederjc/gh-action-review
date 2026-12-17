@@ -55,7 +55,7 @@ def usage_entry(axis, data):
         "cache_write_tokens": data.cache_write_tokens,
         "reasoning_tokens": data.reasoning_tokens,
         "nano_aiu": data.copilot_usage.total_nano_aiu if data.copilot_usage else None,
-        "cost": data.cost,
+        "sdk_cost": data.cost,
         "duration_ms": ms(data.duration),
         "fusion_phase": fusion.phase_kind if fusion else None,
         "fusion_source_model": fusion.source_model if fusion else None,

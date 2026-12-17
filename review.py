@@ -20,7 +20,7 @@ FINDING_PREFIX = re.compile(r"^\*\*(?:Standards|Spec)\*\* · (Blocker|Finding): 
 UNSAFE_MARKDOWN = re.compile(r"</?[a-z!]|https?://|!\[|\]\(|\]\[|(?<!\w)@[\w-]", re.I)
 USAGE_TOTALS = (
     "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
-    "reasoning_tokens", "nano_aiu", "cost",
+    "reasoning_tokens",
 )
 # One usage record per run that calls the model; written to REVIEW_USAGE_FILE.
 usage = {}
@@ -34,8 +34,21 @@ def write_usage(outcome):
     totals = {
         key: sum(call[key] for call in calls if call.get(key) is not None) for key in USAGE_TOTALS
     }
+    totals["sdk_cost"] = (
+        sum(call["sdk_cost"] for call in calls)
+        if calls and all(call.get("sdk_cost") is not None for call in calls) else None
+    )
+    nano_aiu = (
+        sum(call["nano_aiu"] for call in calls)
+        if calls and all(call.get("nano_aiu") is not None for call in calls) else None
+    )
+    totals.update(
+        nano_aiu=nano_aiu,
+        ai_credits=nano_aiu / 1_000_000_000 if nano_aiu is not None else None,
+        estimated_cost_usd=nano_aiu / 100_000_000_000 if nano_aiu is not None else None,
+    )
     record = {
-        "schema": 1,
+        "schema": 2,
         **usage,
         "outcome": outcome,
         "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),

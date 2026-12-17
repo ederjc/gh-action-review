@@ -187,7 +187,7 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
                     data = AssistantUsageData(
                         model="claude-opus-4.6", input_tokens=100, output_tokens=20,
                         copilot_usage=AssistantUsageCopilotUsage(total_nano_aiu=5.0),
-                        duration=timedelta(seconds=2),
+                        cost=1.0, duration=timedelta(seconds=2),
                     )
                     handlers[0](Mock(data=data))
                     if len(sessions) == 2:
@@ -216,11 +216,12 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(["Spec", "Standards"], sorted(call["axis"] for call in calls))
             self.assertEqual({"claude-opus-4.6"}, {call["model"] for call in calls})
             self.assertEqual([5.0, 5.0], [call["nano_aiu"] for call in calls])
+            self.assertEqual([1.0, 1.0], [call["sdk_cost"] for call in calls])
             self.assertEqual([2000, 2000], [call["duration_ms"] for call in calls])
 
     def test_failed_worker_still_produces_a_usage_record(self):
         call_entry = {"axis": "Standards", "model": "gpt-5", "input_tokens": 100, "output_tokens": 20,
-                      "nano_aiu": 5.0, "cost": None}
+                      "nano_aiu": 247835000.0, "sdk_cost": 1.0}
 
         def worker(*args, **kwargs):
             Path(kwargs["env"]["REVIEW_USAGE_PATH"]).write_text(json.dumps([call_entry, call_entry]))
@@ -237,12 +238,38 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
                     review.assess({}, Path("SKILL.md"), "github_pat_test")
                 review.write_usage("failed")
             record = json.loads(record_file.read_text())
+        self.assertEqual(2, record["schema"])
         self.assertEqual("failed", record["outcome"])
         self.assertEqual("fusion", record["configured_model"])
         self.assertEqual(
-            {"calls": 2, "input_tokens": 200, "output_tokens": 40, "nano_aiu": 10.0, "cost": 0},
-            {key: record["totals"][key] for key in ("calls", "input_tokens", "output_tokens", "nano_aiu", "cost")},
+            {
+                "calls": 2, "input_tokens": 200, "output_tokens": 40,
+                "nano_aiu": 495670000.0, "ai_credits": 0.49567,
+                "estimated_cost_usd": 0.0049567, "sdk_cost": 2.0,
+            },
+            {key: record["totals"][key] for key in (
+                "calls", "input_tokens", "output_tokens", "nano_aiu",
+                "ai_credits", "estimated_cost_usd", "sdk_cost",
+            )},
         )
+        self.assertEqual(1.0, record["calls"][0]["sdk_cost"])
+        self.assertNotIn("cost", record["calls"][0])
+
+    def test_missing_ai_units_do_not_look_like_zero_cost(self):
+        with tempfile.TemporaryDirectory() as directory:
+            record_file = Path(directory) / "usage.json"
+            for calls in ([{"nano_aiu": 247835000.0}, {"nano_aiu": None}], [{"nano_aiu": None}]):
+                with (
+                    self.subTest(calls=calls),
+                    patch.dict(os.environ, {"REVIEW_USAGE_FILE": str(record_file)}, clear=True),
+                    patch.dict(review.usage, {"calls": calls}, clear=True),
+                ):
+                    review.write_usage("failed")
+                totals = json.loads(record_file.read_text())["totals"]
+                self.assertIsNone(totals["nano_aiu"])
+                self.assertIsNone(totals["ai_credits"])
+                self.assertIsNone(totals["estimated_cost_usd"])
+                self.assertIsNone(totals["sdk_cost"])
 
     def test_no_usage_record_without_a_model_call(self):
         with tempfile.TemporaryDirectory() as directory:
