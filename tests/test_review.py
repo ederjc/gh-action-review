@@ -294,7 +294,7 @@ class ReviewFlowTests(unittest.TestCase):
             "GITHUB_REPOSITORY": REPOSITORY, "GITHUB_REF": "refs/heads/ifx-main", "GITHUB_RUN_ID": "1001",
             "REVIEWER_LOGIN": "ifx-makers-bot", "GITHUB_TOKEN": "api-token",
             "REVIEW_TOKEN": "writer-token", "COPILOT_GITHUB_TOKEN": "github_pat_another",
-            "REVIEW_REQUIRED_CHECKS": "[]", "REVIEW_DATA_APPROVED": "true", "REVIEW_SKILL_FILE": __file__,
+            "REVIEW_REQUIRED_CHECKS": "[]", "REVIEW_SKILL_FILE": __file__,
         }
         self.enterContext(patch.dict(os.environ, self.env, clear=True))
         self.api = Mock()

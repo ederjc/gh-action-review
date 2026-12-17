@@ -17,9 +17,6 @@ inputs:
   required_checks:
     description: JSON list of required check names
     required: true
-  data_approved:
-    description: Must be true after the repository has approved sending review data to Copilot
-    required: true
   usage_retention_days:
     description: Days to keep the copilot-review-usage artifact (0 uses the repository default)
     required: false
@@ -48,7 +45,6 @@ runs:
         COPILOT_GITHUB_TOKEN: ${{ inputs.copilot_token }}
         GITHUB_TOKEN: ${{ inputs.github_token }}
         REVIEW_TOKEN: ${{ inputs.review_token }}
-        REVIEW_DATA_APPROVED: ${{ inputs.data_approved }}
         REVIEWER_LOGIN: ${{ inputs.reviewer_login }}
         REVIEW_REQUIRED_CHECKS: ${{ inputs.required_checks }}
         REVIEW_SKILL_FILE: ${{ github.workspace }}/review-skill/skills/engineering/code-review/SKILL.md
