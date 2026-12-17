@@ -52,7 +52,7 @@ runs:
         REVIEWER_LOGIN: ${{ inputs.reviewer_login }}
         REVIEW_REQUIRED_CHECKS: ${{ inputs.required_checks }}
         REVIEW_SKILL_FILE: ${{ github.workspace }}/review-skill/skills/engineering/code-review/SKILL.md
-        REVIEW_USAGE_FILE: ${{ runner.temp }}/copilot-review-usage/usage.json
+        REVIEW_USAGE_FILE: ${{ runner.temp }}/copilot-review-usage/copilot-review-usage.json
       run: |
         mkdir -p "$(dirname "$REVIEW_USAGE_FILE")"
         python "${{ github.action_path }}/review.py"
@@ -60,7 +60,7 @@ runs:
       if: ${{ !cancelled() }}
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: copilot-review-usage
-        path: ${{ runner.temp }}/copilot-review-usage/usage.json
+        path: ${{ runner.temp }}/copilot-review-usage/copilot-review-usage.json
+        archive: 'false'
         if-no-files-found: ignore
         retention-days: ${{ inputs.usage_retention_days }}
