@@ -29,7 +29,6 @@ This Python reviewer runs on GitHub-hosted Actions. It uses the GitHub Copilot S
 
    | Variable | Value |
    | --- | --- |
-   | `REVIEW_DATA_APPROVED` | `true` to opt in after the data review. |
    | `REVIEWER_LOGIN` | `ifx-makers-bot` (recommended), or `github-actions[bot]` if repository policy permits. |
    | `REVIEW_MODEL` | Optional Copilot model ID, for example `claude-sonnet-4.6`. If unset or blank, both review sessions use Copilot Fusion Standard (`fusion`). Other models use their default effort. |
    | `REVIEW_REQUIRED_CHECKS` | Explicit JSON array of required **CI check or commit status names**. Keep it in sync with GitHub, for example `["unit-tests"]`. Use `[]` only if no CI check is required. Do not include this reviewer. |
@@ -69,7 +68,7 @@ The workflow uses trusted default-branch code on `pull_request_target`. Do not a
 
 ## Verify the reviewer
 
-GitHub loads `pull_request_target` from the default branch. A PR that first adds the workflow cannot trigger its own review. After merge and opt-in, request a review on an eligible PR and check the review identity and usage artifact. Do not change merge rules for this test.
+Adding the workflow is the repository's opt-in to sending review inputs to Copilot. GitHub loads `pull_request_target` from the default branch, so a PR that first adds the workflow cannot trigger its own review. After merge and configuration, request a review on an eligible PR and check the review identity and usage artifact. Do not change merge rules for this test.
 
 Local regression tests do not need credentials:
 

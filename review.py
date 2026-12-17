@@ -248,8 +248,6 @@ def run():
     default_branch = event["repository"]["default_branch"]
     if env("GITHUB_REF") != f"refs/heads/{default_branch}":
         raise ReviewError("The reviewer must run from the default branch.")
-    if os.environ.get("REVIEW_DATA_APPROVED") != "true":
-        raise ReviewError("The repository has not opted in to sending review data to Copilot.")
     repo = f"/repos/{repository}"
     path = f"{repo}/pulls/{number}"
     api = GitHub(env("GITHUB_TOKEN"))
