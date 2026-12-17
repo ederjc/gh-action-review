@@ -16,14 +16,15 @@ import review
 
 
 BASE, OLD, HEAD = "a" * 40, "b" * 40, "c" * 40
-PATH = "/repos/ederjc/micropython-psoc-edge/pulls/4"
+REPOSITORY = "infineon/test"
+PATH = f"/repos/{REPOSITORY}/pulls/4"
 REFERENCED = "@@ -1,2 +1,2 @@\n def value():\n-    return 0\n+    return 1"
 FILE = {"filename": "impl.py", "status": "modified", "additions": 1, "deletions": 1, "patch": REFERENCED}
 
 
-def pr(repository=gh.PILOT, author="ederjc", *, draft=False, from_fork=False):
+def pr(repository=REPOSITORY, author="member", *, draft=False, from_fork=False):
     base = {"id": 11, "full_name": repository, "fork": True}
-    head = {"id": 12, "full_name": "other/micropython-psoc-edge"} if from_fork else base
+    head = {"id": 12, "full_name": "other/test"} if from_fork else base
     return {
         "state": "open", "draft": draft, "user": {"login": author, "type": "User"},
         "base": {"sha": BASE, "repo": base}, "head": {"sha": HEAD, "repo": head},
@@ -39,15 +40,14 @@ def assessment(findings=None, threads=None):
 
 
 class EligibilityTests(unittest.TestCase):
-    def test_pilot_allows_a_source_branch_in_the_fork_but_not_an_external_fork(self):
-        self.assertTrue(gh.eligible(pr(), gh.PILOT))
-        self.assertFalse(gh.eligible(pr(from_fork=True), gh.PILOT))
-        self.assertFalse(gh.eligible(pr(author="someone-else"), gh.PILOT))
-        self.assertFalse(gh.eligible(pr(draft=True), gh.PILOT))
+    def test_rejects_external_repositories_forks_and_drafts_before_membership_lookup(self):
+        self.assertFalse(gh.eligible(pr("other/test"), "other/test"))
+        self.assertFalse(gh.eligible(pr(from_fork=True), REPOSITORY))
+        self.assertFalse(gh.eligible(pr(draft=True), REPOSITORY))
 
     @patch.object(gh, "GitHub")
     def test_production_requires_verified_membership(self, github):
-        repository = "infineon/micropython-psoc-edge"
+        repository = REPOSITORY
         request = pr(repository, "member")
         with self.assertRaisesRegex(gh.ReviewError, "No credential"):
             gh.eligible(request, repository)
@@ -287,11 +287,11 @@ class ReviewFlowTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.event_file = Path(directory.name) / "event.json"
-        self.event = {"action": "opened", "number": 4, "repository": {"default_branch": "psoc-edge-main"}}
+        self.event = {"action": "opened", "number": 4, "repository": {"default_branch": "ifx-main"}}
         self.write_event()
         self.env = {
             "GITHUB_EVENT_PATH": str(self.event_file), "GITHUB_EVENT_NAME": "pull_request_target",
-            "GITHUB_REPOSITORY": gh.PILOT, "GITHUB_REF": "refs/heads/psoc-edge-main", "GITHUB_RUN_ID": "1001",
+            "GITHUB_REPOSITORY": REPOSITORY, "GITHUB_REF": "refs/heads/ifx-main", "GITHUB_RUN_ID": "1001",
             "REVIEWER_LOGIN": "ifx-makers-bot", "GITHUB_TOKEN": "api-token",
             "REVIEW_TOKEN": "writer-token", "COPILOT_GITHUB_TOKEN": "github_pat_another",
             "REVIEW_REQUIRED_CHECKS": "[]", "REVIEW_DATA_APPROVED": "true", "REVIEW_SKILL_FILE": __file__,
@@ -301,6 +301,8 @@ class ReviewFlowTests(unittest.TestCase):
         self.writer = Mock()
         self.writer.get.return_value = {"login": "ifx-makers-bot"}
         self.github = self.enterContext(patch.object(review, "GitHub", side_effect=[self.api, self.writer]))
+        self.membership = self.enterContext(patch.object(gh, "GitHub"))
+        self.membership.return_value.get.return_value = True
         self.assess = self.enterContext(patch.object(review, "assess"))
         self.api.get.side_effect = self.get
         self.reviews, self.comments = [], []
@@ -338,24 +340,20 @@ class ReviewFlowTests(unittest.TestCase):
         self.assertNotIn(self.env["REVIEW_TOKEN"], json.dumps(inputs))
 
     def test_infineon_membership_uses_bot_pat_in_both_review_modes(self):
-        repository = "infineon/test"
-        self.current = pr(repository, "member")
-        self.path = f"/repos/{repository}/pulls/4"
         self.assess.return_value = assessment()
         for reviewer, posting_key in [("ifx-makers-bot", "REVIEW_TOKEN"), ("github-actions[bot]", "GITHUB_TOKEN")]:
             with (
                 self.subTest(reviewer=reviewer),
-                patch.dict(os.environ, {"GITHUB_REPOSITORY": repository, "REVIEWER_LOGIN": reviewer}),
-                patch.object(gh, "GitHub") as membership,
+                patch.dict(os.environ, {"REVIEWER_LOGIN": reviewer}),
             ):
                 self.github.reset_mock(side_effect=True)
                 self.github.side_effect = [self.api, self.writer]
                 self.writer.reset_mock()
-                membership.return_value.get.return_value = True
+                self.membership.reset_mock()
                 review.run()
-                self.assertGreaterEqual(membership.call_count, 2)
+                self.assertGreaterEqual(self.membership.call_count, 2)
                 self.assertEqual(
-                    membership.call_args_list, [call(self.env["REVIEW_TOKEN"])] * membership.call_count,
+                    self.membership.call_args_list, [call(self.env["REVIEW_TOKEN"])] * self.membership.call_count,
                 )
                 self.assertEqual(
                     self.github.call_args_list,
