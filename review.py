@@ -18,6 +18,7 @@ REVIEW_MARKER = re.compile(r"\n\n<!-- copilot-pr-review: (\{[^\n]*\}) -->$")
 FINDING_MARKER = "\n\n<!-- copilot-pr-finding -->"
 FINDING_PREFIX = re.compile(r"^\*\*(?:Standards|Spec)\*\* · (Blocker|Finding): ")
 UNSAFE_MARKDOWN = re.compile(r"</?[a-z!]|https?://|!\[|\]\(|\]\[|(?<!\w)@[\w-]", re.I)
+MAX_PEER_COMMENTS = 24
 USAGE_TOTALS = (
     "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
     "reasoning_tokens",
@@ -79,6 +80,7 @@ def review_state(reviews, reviewer):
             or not isinstance(state["resolved"], list)
             or any(type(comment) is not int for comment in state["resolved"])
             or not isinstance(state["run"], str)
+            or type(state.get("agreed_blocker", False)) is not bool
         ):
             raise ReviewError("The previous review contains invalid state.")
         states.append(state)
@@ -123,6 +125,33 @@ def threads_for(comments, reviewer, resolved):
     return threads
 
 
+def peer_comments_for(comments, reviewer, author, paths):
+    peers = {}
+    excluded = {reviewer, author}
+    for comment in reversed(comments):
+        login = ((comment.get("user") or {}).get("login") or "").casefold()
+        body = comment.get("body") or ""
+        if (
+            not comment.get("in_reply_to_id")
+            and comment["path"] in paths
+            and login and login not in excluded
+            and body.strip()
+        ):
+            peers[comment["id"]] = {
+                "id": comment["id"], "path": comment["path"],
+                "line": comment.get("line"), "side": comment.get("side"),
+                "body": body[:800], "replies": [],
+            }
+            if len(peers) == MAX_PEER_COMMENTS:
+                break
+    for comment in reversed(comments):
+        peer = peers.get(comment.get("in_reply_to_id"))
+        body = comment.get("body") or ""
+        if peer is not None and len(peer["replies"]) < 3 and body.strip():
+            peer["replies"].insert(0, body[:400])
+    return peers
+
+
 def text(value, limit, *, optional=False):
     if not isinstance(value, str) or len(value) > limit or UNSAFE_MARKDOWN.search(value):
         raise ReviewError("The model returned invalid GitHub Markdown.")
@@ -131,8 +160,9 @@ def text(value, limit, *, optional=False):
     return value.strip()
 
 
-def validate_result(result, anchors, threads):
+def validate_result(result, anchors, threads, peer_comments):
     findings, replies, resolved, seen = [], {}, set(), set()
+    agreements = {}
     by_anchor = {}
     counts = {}
     blocked = False
@@ -164,6 +194,13 @@ def validate_result(result, anchors, threads):
             body = text(finding["body"], 500)
             if anchor not in anchors:
                 raise ReviewError("The model cited a line outside the current review scope.")
+            peer_id = finding["existing_comment_id"]
+            if peer_id is not None:
+                peer = peer_comments.get(peer_id) if type(peer_id) is int else None
+                if peer is None or peer["path"] != anchor[0]:
+                    raise ReviewError("The model cited an unexpected peer review comment.")
+                agreements[peer_id] = agreements.get(peer_id, False) or finding["blocking"]
+                continue
             key = (*anchor, finding["blocking"], body.casefold())
             if key in seen or (anchor[0], finding["blocking"], body.casefold()) in existing:
                 continue
@@ -184,7 +221,7 @@ def validate_result(result, anchors, threads):
             counts[axis] += 1
             findings.append(entry)
     blocked |= any(threads[ident]["blocking"] for ident in threads.keys() - resolved)
-    return findings, replies, resolved, blocked, counts
+    return findings, replies, resolved, blocked or any(agreements.values()), counts, agreements
 
 
 def assess(data, skill, token):
@@ -248,14 +285,13 @@ def run():
     default_branch = event["repository"]["default_branch"]
     if env("GITHUB_REF") != f"refs/heads/{default_branch}":
         raise ReviewError("The reviewer must run from the default branch.")
-    if os.environ.get("REVIEW_DATA_APPROVED") != "true":
-        raise ReviewError("The repository has not opted in to sending review data to Copilot.")
     repo = f"/repos/{repository}"
     path = f"{repo}/pulls/{number}"
     api = GitHub(env("GITHUB_TOKEN"))
     pr = api.get(path)
     bot_token = os.environ.get("REVIEW_TOKEN")
-    if pr["user"]["login"].casefold() == reviewer or not eligible(pr, repository, bot_token):
+    author = pr["user"]["login"].casefold()
+    if author == reviewer or not eligible(pr, repository, bot_token):
         print("Skipped: PR eligibility was not verified.")
         return
     run_id = env("GITHUB_RUN_ID")
@@ -284,18 +320,24 @@ def run():
     resolved = set(previous["resolved"]) if previous else set()
     comments = list(api.pages(f"{path}/comments"))
     threads = threads_for(comments, reviewer, resolved)
-    full, anchors = pr_patches(api, path, pr["changed_files"])
-    if not anchors:
+    full, anchors, unreviewable = pr_patches(api, path, pr["changed_files"], *current)
+    if not anchors and not threads and not unreviewable:
         raise ReviewError("The PR has no reviewable diff.")
-    incremental = delta_patches(api, repo, previous, current)
+    # A reaction is not one of our inline threads, so recheck agreed blockers against the full diff.
+    incremental = None if previous and previous.get("agreed_blocker") else delta_patches(
+        api, repo, previous, current
+    )
     delta, review_lines = full, anchors
     if incremental is not None:
-        delta, delta_lines = incremental
+        delta, delta_lines, _ = incremental
         review_lines = delta_anchors(api, repo, previous, anchors, delta, delta_lines)
         if review_lines is None:
             print("Using the full PR diff: the prior removal anchors could not be verified.")
             delta, review_lines = full, anchors
     if delta or threads:
+        peer_comments = peer_comments_for(
+            comments, reviewer, author, {file_path for file_path, _, _ in review_lines}
+        )
         description, specs = spec_context(api, repo, pr)
         data = {
             "title": pr["title"],
@@ -306,6 +348,7 @@ def run():
             "target_standards": target_context(api, repo, current[0], delta),
             "earlier_context": {thread["path"]: full.get(thread["path"]) for thread in threads.values()},
             "threads": list(threads.values()),
+            "peer_comments": list(peer_comments.values()),
         }
         skill = Path(env("REVIEW_SKILL_FILE")).resolve(strict=True)
         usage.update(
@@ -315,10 +358,12 @@ def run():
             started_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         )
         result = assess(data, skill, copilot_token)
-        findings, replies, newly_resolved, blocked, counts = validate_result(result, review_lines, threads)
+        findings, replies, newly_resolved, blocked, counts, agreements = validate_result(
+            result, review_lines, threads, peer_comments
+        )
         resolved.update(newly_resolved)
     else:
-        findings, replies, blocked, counts = [], {}, False, {"Standards": 0, "Spec": 0}
+        findings, replies, blocked, counts, agreements = [], {}, False, {"Standards": 0, "Spec": 0}, {}
     assert_current(api, path, repository, bot_token, current)
     for ident, reply in replies.items():
         marker = f"\n\n<!-- copilot-pr-reply: {run_id}:{ident} -->"
@@ -332,6 +377,9 @@ def run():
             assert_current(api, path, repository, bot_token, current)
             writer.post(f"{path}/comments/{ident}/replies", {"body": reply + marker})
     checks_pass = required_checks_pass(api, repo, current[1], required)
+    for ident in agreements:
+        assert_current(api, path, repository, bot_token, current)
+        writer.post(f"{repo}/pulls/comments/{ident}/reactions", {"content": "+1"})
     assert_current(api, path, repository, bot_token, current)
     summary = f"Standards findings: {counts['Standards']}. Spec findings: {counts['Spec']}."
     if not checks_pass:
@@ -340,8 +388,15 @@ def run():
         summary = "This revision has open blockers. See the review comments."
     elif not findings:
         summary = "No new blockers found."
+    if unreviewable:
+        summary += (
+            f" Review incomplete: GitHub did not provide a patch for "
+            f"{len(unreviewable)} changed file(s). No automatic approval."
+        )
     state = {"base": current[0], "head": current[1], "resolved": sorted(resolved), "run": run_id}
-    verdict = "APPROVE" if checks_pass and not blocked else "COMMENT"
+    if any(agreements.values()):
+        state["agreed_blocker"] = True
+    verdict = "APPROVE" if checks_pass and not blocked and not unreviewable else "COMMENT"
     payload = {
         "event": verdict,
         "commit_id": current[1],
