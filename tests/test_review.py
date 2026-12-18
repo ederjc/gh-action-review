@@ -119,14 +119,23 @@ class DiffTests(unittest.TestCase):
         actual = gh.delta_anchors(api, "/repos/owner/repo", {"base": BASE, "head": OLD}, current, {"impl.py": ""}, delta)
         self.assertEqual({("impl.py", "LEFT", 5)}, actual)
 
-    def test_rejects_output_not_on_a_changed_line_or_with_a_mention(self):
+    def test_rejects_output_not_on_a_changed_line(self):
         invalid = {"path": "impl.py", "side": "RIGHT", "line": 1, "body": "Wrong line.", "blocking": True}
         with self.assertRaisesRegex(gh.ReviewError, "outside"):
             review.validate_result(assessment([invalid]), gh.patches([FILE])[1], {}, {})
-        with self.assertRaisesRegex(gh.ReviewError, "invalid GitHub Markdown"):
-            review.validate_result(
-                assessment([{**invalid, "line": 2, "body": "Notify @team."}]), gh.patches([FILE])[1], {}, {}
-            )
+
+    def test_quotes_unsafe_markdown_as_inline_code(self):
+        cases = {
+            "Notify @team.": "Notify `@team.`",
+            "Keep `<image href=\"https://x\">` and https://y": "Keep `<image href=\"https://x\">` and `https://y`",
+            "Use ![pinout](img/a.svg) here.": "Use `![pinout](img/a.svg)` here.",
+            "Odd ` tick <b>x</b>": "Odd  tick `<b>x</b>`",
+            "Escaped \\`a https://z`": "Escaped \\a `https://z`",
+            "Long ``a`b @x``": "Long ``a`b @x``",
+        }
+        for value, expected in cases.items():
+            with self.subTest(value=value):
+                self.assertEqual(expected, review.text(value, 500))
 
     def test_one_comment_per_line_prefers_the_blocker(self):
         anchors = gh.patches([FILE])[1]
