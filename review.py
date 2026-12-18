@@ -187,7 +187,68 @@ def text(value, limit, *, optional=False):
     return value.strip()
 
 
-def validate_result(result, anchors, threads, peer_comments):
+def apply_similarity_groups(findings, groups):
+    def unchanged():
+        retained = [finding.copy() for finding in findings]
+        counts = {
+            axis: sum(finding["axis"] == axis for finding in retained)
+            for axis in ("Standards", "Spec")
+        }
+        for finding in retained:
+            finding.pop("axis", None)
+            finding.pop("similarity_id", None)
+        return retained, counts
+
+    if not groups:
+        return unchanged()
+    by_id = {finding["similarity_id"]: finding for finding in findings}
+    claimed, dropped, replacements = set(), set(), {}
+    for group in groups:
+        if not isinstance(group, dict):
+            print("Similarity results were invalid; keeping all findings.", file=sys.stderr)
+            return unchanged()
+        ids = group.get("ids")
+        keep_id = group.get("keep_id")
+        if (
+            not isinstance(ids, list) or not 2 <= len(ids) <= 8
+            or any(not isinstance(ident, str) for ident in ids)
+            or len(ids) != len(set(ids)) or keep_id not in ids
+            or any(ident not in by_id for ident in ids)
+            or claimed.intersection(ids)
+        ):
+            print("Similarity results were invalid; keeping all findings.", file=sys.stderr)
+            return unchanged()
+        members = [by_id[ident] for ident in ids]
+        if len({member["path"] for member in members}) != 1:
+            print("Similarity results crossed file boundaries; keeping all findings.", file=sys.stderr)
+            return unchanged()
+        claimed.update(ids)
+        preferred = by_id[keep_id]
+        blockers = [
+            member for member in members
+            if FINDING_PREFIX.match(member["body"])[1] == "Blocker"
+        ]
+        selected = preferred if not blockers or preferred in blockers else blockers[0]
+        replacements[selected["similarity_id"]] = selected
+        dropped.update(ident for ident in ids if ident != selected["similarity_id"])
+
+    merged = []
+    for finding in findings:
+        if finding["similarity_id"] in dropped:
+            continue
+        selected = replacements.get(finding["similarity_id"], finding).copy()
+        merged.append(selected)
+    counts = {
+        axis: sum(finding["axis"] == axis for finding in merged)
+        for axis in ("Standards", "Spec")
+    }
+    for finding in merged:
+        finding.pop("axis", None)
+        finding.pop("similarity_id", None)
+    return merged, counts
+
+
+def validate_result(result, anchors, threads, peer_comments, *, similarity_groups=()):
     findings, replies, resolved, seen = [], {}, set(), set()
     agreements = {}
     by_anchor = {}
@@ -216,7 +277,8 @@ def validate_result(result, anchors, threads, peer_comments):
         report = result[axis]
         if len(report["findings"]) > 4:
             raise ReviewError("The model exceeded the finding limit.")
-        for finding in report["findings"]:
+        for finding_index, finding in enumerate(report["findings"]):
+            similarity_id = f"{axis}:{finding_index}"
             anchor = finding["path"], finding["side"], finding["line"]
             body = text(finding["body"], 500)
             if anchor not in anchors:
@@ -235,6 +297,7 @@ def validate_result(result, anchors, threads, peer_comments):
             entry = {
                 "path": anchor[0], "side": anchor[1], "line": anchor[2],
                 "body": f"**{axis}** · {'Blocker' if finding['blocking'] else 'Finding'}: {body}" + FINDING_MARKER,
+                "axis": axis, "similarity_id": similarity_id,
             }
             # One comment per line: keep the first finding unless a later one is a blocker.
             earlier = by_anchor.get(anchor)
@@ -247,6 +310,8 @@ def validate_result(result, anchors, threads, peer_comments):
             blocked |= finding["blocking"]
             counts[axis] += 1
             findings.append(entry)
+    findings, counts = apply_similarity_groups(findings, similarity_groups)
+    blocked |= any(FINDING_PREFIX.match(finding["body"])[1] == "Blocker" for finding in findings)
     blocked |= any(threads[ident]["blocking"] for ident in threads.keys() - resolved)
     return findings, replies, resolved, blocked or any(agreements.values()), counts, agreements
 
@@ -385,8 +450,10 @@ def run():
             started_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         )
         result = assess(data, skill, copilot_token)
+        similarity = result.get("similarity", {})
+        similarity_groups = similarity.get("groups", []) if isinstance(similarity, dict) else []
         findings, replies, newly_resolved, blocked, counts, agreements = validate_result(
-            result, review_lines, threads, peer_comments
+            result, review_lines, threads, peer_comments, similarity_groups=similarity_groups
         )
         resolved.update(newly_resolved)
     else:

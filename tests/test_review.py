@@ -149,6 +149,65 @@ class DiffTests(unittest.TestCase):
         self.assertTrue(blocked)
         self.assertEqual(counts, {"Standards": 0, "Spec": 1})
 
+    def test_similarity_merge_keeps_one_comment_and_preserves_blocker(self):
+        anchors = {("impl.py", "RIGHT", 78), ("impl.py", "RIGHT", 82)}
+        result = assessment([{
+            "path": "impl.py", "side": "RIGHT", "line": 78,
+            "body": "The upload command uses a serial port.", "blocking": False,
+        }])
+        result["Spec"]["findings"] = [{
+            "path": "impl.py", "side": "RIGHT", "line": 82,
+            "body": "The upload command must use KitProg3.", "blocking": True,
+            "existing_comment_id": None,
+        }]
+        groups = [{"ids": ["Standards:0", "Spec:0"], "keep_id": "Standards:0"}]
+
+        findings, _, _, blocked, counts, _ = review.validate_result(
+            result, anchors, {}, {}, similarity_groups=groups
+        )
+
+        self.assertEqual(1, len(findings))
+        self.assertEqual(("impl.py", "RIGHT", 82), tuple(findings[0][key] for key in ("path", "side", "line")))
+        self.assertIn("Blocker", findings[0]["body"])
+        self.assertTrue(blocked)
+        self.assertEqual({"Standards": 0, "Spec": 1}, counts)
+        self.assertNotIn("similarity_id", findings[0])
+
+    def test_similarity_does_not_merge_distinct_findings_in_the_same_file(self):
+        anchors = {("impl.py", "RIGHT", 2), ("impl.py", "RIGHT", 3)}
+        result = assessment([{
+            "path": "impl.py", "side": "RIGHT", "line": 2,
+            "body": "The output misses one value.", "blocking": False,
+        }])
+        result["Spec"]["findings"] = [{
+            "path": "impl.py", "side": "RIGHT", "line": 3,
+            "body": "The argument name is wrong.", "blocking": False,
+            "existing_comment_id": None,
+        }]
+
+        findings, _, _, _, _, _ = review.validate_result(result, anchors, {}, {})
+
+        self.assertEqual(2, len(findings))
+
+    def test_invalid_similarity_group_keeps_all_findings(self):
+        anchors = {("impl.py", "RIGHT", 2), ("other.py", "RIGHT", 3)}
+        result = assessment([{
+            "path": "impl.py", "side": "RIGHT", "line": 2,
+            "body": "The output misses one value.", "blocking": False,
+        }])
+        result["Spec"]["findings"] = [{
+            "path": "other.py", "side": "RIGHT", "line": 3,
+            "body": "The argument name is wrong.", "blocking": False,
+            "existing_comment_id": None,
+        }]
+
+        findings, _, _, _, _, _ = review.validate_result(
+            result, anchors, {}, {},
+            similarity_groups=[{"ids": ["Standards:0", "Spec:0"], "keep_id": "Standards:0"}],
+        )
+
+        self.assertEqual(2, len(findings))
+
     def test_required_checks_fail_closed(self):
         api = Mock()
         api.get.side_effect = [
@@ -170,6 +229,27 @@ class DiffTests(unittest.TestCase):
 
 
 class ModelTests(unittest.IsolatedAsyncioTestCase):
+    def test_similarity_candidates_are_limited_to_repeated_paths(self):
+        reports = {
+            "Standards": {"findings": [
+                {"path": "same.py", "side": "RIGHT", "line": 2, "body": "One issue.",
+                 "blocking": False, "existing_comment_id": None},
+                {"path": "other.py", "side": "RIGHT", "line": 4, "body": "Other issue.",
+                 "blocking": False, "existing_comment_id": None},
+            ]},
+            "Spec": {"findings": [
+                {"path": "same.py", "side": "LEFT", "line": 2, "body": "Same issue.",
+                 "blocking": True, "existing_comment_id": None},
+                {"path": "same.py", "side": "RIGHT", "line": 5, "body": "Peer issue.",
+                 "blocking": False, "existing_comment_id": 17},
+            ]},
+        }
+
+        candidates = model_worker.similarity_candidates(reports)
+
+        self.assertEqual(["Standards:0"], [item["id"] for item in candidates if item["axis"] == "Standards"])
+        self.assertEqual(["Spec:0"], [item["id"] for item in candidates if item["axis"] == "Spec"])
+
     def test_worker_receives_configured_model_or_fusion_default(self):
         cases = [
             ({}, "fusion"),
@@ -219,6 +299,108 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
                         [peer_comments, peer_comments],
                         [json.loads(request.args[0])["peer_comments"] for request in session.send_and_wait_typed.await_args_list],
                     )
+
+    async def test_worker_runs_final_similarity_session_for_same_file_findings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            skill = Path(directory) / "SKILL.md"
+            skill.write_text("---\nname: code-review\n---\n")
+            standards = model_worker.Result(
+                findings=[
+                    model_worker.Finding(
+                        path="impl.py", side="RIGHT", line=2, body="Port is incorrect.",
+                        blocking=False, existing_comment_id=None,
+                    ),
+                    model_worker.Finding(
+                        path="other.py", side="RIGHT", line=4, body="Separate finding.",
+                        blocking=False, existing_comment_id=None,
+                    ),
+                ],
+                threads=[],
+            )
+            spec = model_worker.Result(
+                findings=[model_worker.Finding(
+                    path="impl.py", side="LEFT", line=2, body="Upload should use KitProg3.",
+                    blocking=True, existing_comment_id=None,
+                )],
+                threads=[],
+            )
+            similarity = model_worker.SimilarityResult(groups=[
+                model_worker.SimilarityGroup(ids=["Standards:0", "Spec:0"], keep_id="Spec:0"),
+            ])
+            sessions = []
+            for result in (standards, spec, similarity):
+                session = Mock(spec=CopilotSession)
+                session.send_and_wait_typed.return_value = result
+                sessions.append(session)
+            client = Mock(spec=CopilotClient)
+            client.create_session.side_effect = sessions
+            environment = {
+                "COPILOT_GITHUB_TOKEN": "github_pat_test", "REVIEW_MODEL": "fusion",
+                "REVIEW_USAGE_PATH": str(Path(directory) / "usage.json"),
+            }
+            output = io.StringIO()
+            with (
+                patch.object(model_worker, "CopilotClient", return_value=client),
+                patch.dict(os.environ, environment, clear=True),
+                patch("sys.argv", ["model_worker.py", str(skill)]),
+                patch("sys.stdin", io.StringIO(json.dumps({
+                    "threads": [], "peer_comments": [],
+                }))),
+                patch("sys.stdout", output),
+            ):
+                await model_worker.main()
+
+            self.assertEqual(3, client.create_session.await_count)
+            similarity_request = sessions[2].send_and_wait_typed.call_args.args[0]
+            self.assertEqual(
+                ["Standards:0", "Spec:0"],
+                [item["id"] for item in json.loads(similarity_request)["findings"]],
+            )
+            self.assertEqual(model_worker.SimilarityResult, sessions[2].send_and_wait_typed.call_args.args[1])
+            self.assertEqual(
+                [["Standards:0", "Spec:0"]],
+                [group["ids"] for group in json.loads(output.getvalue())["similarity"]["groups"]],
+            )
+
+    async def test_similarity_failure_keeps_original_findings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            skill = Path(directory) / "SKILL.md"
+            skill.write_text("---\nname: code-review\n---\n")
+            finding = model_worker.Finding(
+                path="impl.py", side="RIGHT", line=2, body="Port is incorrect.",
+                blocking=False, existing_comment_id=None,
+            )
+            sessions = []
+            for result in (
+                model_worker.Result(findings=[finding], threads=[]),
+                model_worker.Result(findings=[finding], threads=[]),
+            ):
+                session = Mock(spec=CopilotSession)
+                session.send_and_wait_typed.return_value = result
+                sessions.append(session)
+            client = Mock(spec=CopilotClient)
+            client.create_session.side_effect = sessions
+            environment = {
+                "COPILOT_GITHUB_TOKEN": "github_pat_test", "REVIEW_MODEL": "fusion",
+                "REVIEW_USAGE_PATH": str(Path(directory) / "usage.json"),
+            }
+            output, errors = io.StringIO(), io.StringIO()
+            with (
+                patch.object(model_worker, "CopilotClient", return_value=client),
+                patch.object(model_worker, "assess_similarity", side_effect=RuntimeError("unavailable")),
+                patch.dict(os.environ, environment, clear=True),
+                patch("sys.argv", ["model_worker.py", str(skill)]),
+                patch("sys.stdin", io.StringIO(json.dumps({"threads": [], "peer_comments": []}))),
+                patch("sys.stdout", output),
+                patch("sys.stderr", errors),
+            ):
+                await model_worker.main()
+
+            response = json.loads(output.getvalue())
+            self.assertEqual([], response["similarity"]["groups"])
+            self.assertEqual(1, len(response["Standards"]["findings"]))
+            self.assertEqual(1, len(response["Spec"]["findings"]))
+            self.assertIn("Similarity review skipped", errors.getvalue())
 
     async def test_worker_saves_usage_of_each_axis_even_when_a_session_fails(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -388,6 +570,28 @@ class ReviewFlowTests(unittest.TestCase):
         self.assertEqual(self.current["body"], inputs["description"])
         self.assertEqual(self.env["COPILOT_GITHUB_TOKEN"], token)
         self.assertNotIn(self.env["REVIEW_TOKEN"], json.dumps(inputs))
+
+    def test_similarity_result_is_applied_before_posting(self):
+        result = assessment([{
+            "path": "impl.py", "side": "RIGHT", "line": 2,
+            "body": "The upload command uses a serial port.", "blocking": False,
+        }])
+        result["Spec"]["findings"] = [{
+            "path": "impl.py", "side": "LEFT", "line": 2,
+            "body": "The upload command must use KitProg3.", "blocking": True,
+            "existing_comment_id": None,
+        }]
+        result["similarity"] = {"groups": [{"ids": ["Standards:0", "Spec:0"], "keep_id": "Standards:0"}]}
+        self.assess.return_value = result
+
+        self.assertEqual("COMMENT", review.run())
+
+        payload = self.writer.post.call_args.args[1]
+        self.assertEqual(1, len(payload["comments"]))
+        self.assertEqual("LEFT", payload["comments"][0]["side"])
+        self.assertEqual(2, payload["comments"][0]["line"])
+        self.assertIn("Blocker", payload["comments"][0]["body"])
+        self.assertIn("open blockers", payload["body"])
 
     def test_missing_file_patch_is_reported_and_prevents_approval(self):
         binary = {"filename": "image.svg", "status": "added", "additions": 49, "deletions": 0}
