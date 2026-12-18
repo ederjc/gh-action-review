@@ -104,6 +104,7 @@ current code shows the original concern no longer applies. Give a brief reason f
 fixed, and reply to an open thread only if there is useful new information in
 response to a developer. Use an empty reply otherwise. Use GitHub Markdown and
 short ASD-STE100 sentences. Do not use mentions, URLs, external images, or HTML.
+Put quoted code, tags, paths, and links in inline code.
 """
     session = await client.create_session(
         model=model,

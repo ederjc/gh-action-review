@@ -18,6 +18,7 @@ REVIEW_MARKER = re.compile(r"\n\n<!-- copilot-pr-review: (\{[^\n]*\}) -->$")
 FINDING_MARKER = "\n\n<!-- copilot-pr-finding -->"
 FINDING_PREFIX = re.compile(r"^\*\*(?:Standards|Spec)\*\* · (Blocker|Finding): ")
 UNSAFE_MARKDOWN = re.compile(r"</?[a-z!]|https?://|!\[|\]\(|\]\[|(?<!\w)@[\w-]", re.I)
+CODE_SPAN = re.compile(r"(?<![\\`])(`+)(?!`)(.+?)(?<!`)(\1)(?!`)", re.S)
 MAX_PEER_COMMENTS = 24
 USAGE_TOTALS = (
     "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
@@ -152,9 +153,35 @@ def peer_comments_for(comments, reviewer, author, paths):
     return peers
 
 
+def quote_unsafe(part):
+    # Outside code spans, drop stray backticks and render unsafe tokens as inline code.
+    return re.sub(
+        r"\S+",
+        lambda m: f"`{m[0]}`" if UNSAFE_MARKDOWN.search(m[0]) else m[0],
+        part.replace("`", ""),
+    )
+
+
+def safe_markdown(value):
+    parts = CODE_SPAN.split(value)
+    # split() yields text, opener, content, closer, text, ...
+    for i in range(0, len(parts), 4):
+        part = quote_unsafe(parts[i])
+        # Keep added backticks from merging with a neighbouring code span delimiter.
+        if i and part.startswith("`"):
+            part = " " + part
+        if i + 1 < len(parts) and part.endswith("`"):
+            part += " "
+        parts[i] = part
+    return "".join(parts)
+
+
 def text(value, limit, *, optional=False):
-    if not isinstance(value, str) or len(value) > limit or UNSAFE_MARKDOWN.search(value):
+    if not isinstance(value, str):
         raise ReviewError("The model returned invalid GitHub Markdown.")
+    if len(value) > limit:
+        value = value[:limit - 1].rstrip() + "…"
+    value = safe_markdown(value)
     if not optional and not value.strip():
         raise ReviewError("The model returned an empty finding.")
     return value.strip()
