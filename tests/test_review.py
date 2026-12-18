@@ -136,6 +136,7 @@ class DiffTests(unittest.TestCase):
         for value, expected in cases.items():
             with self.subTest(value=value):
                 self.assertEqual(expected, review.text(value, 500))
+        self.assertEqual("Too long `@x…`", review.text("Too long `@x yz`", 13))
 
     def test_one_comment_per_line_prefers_the_blocker(self):
         anchors = gh.patches([FILE])[1]

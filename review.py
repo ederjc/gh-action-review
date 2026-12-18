@@ -177,8 +177,10 @@ def safe_markdown(value):
 
 
 def text(value, limit, *, optional=False):
-    if not isinstance(value, str) or len(value) > limit:
+    if not isinstance(value, str):
         raise ReviewError("The model returned invalid GitHub Markdown.")
+    if len(value) > limit:
+        value = value[:limit - 1].rstrip() + "…"
     value = safe_markdown(value)
     if not optional and not value.strip():
         raise ReviewError("The model returned an empty finding.")
